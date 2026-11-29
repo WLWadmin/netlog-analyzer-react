@@ -1920,17 +1920,19 @@ describe('G-APP-004 real App entry → production Worker', () => {
     }
   }, 60000);
 
-  it('WP06 real NetLog entries preserve Dataset IDs, byte evidence, source return context and expert exports', async () => {
+  // Each scenario builds a fresh Dataset through the production Worker, keeping
+  // navigation state local while bounding the cost of any single Jest case.
+  const withWp06Dataset = async (run: (context: {
+    view: ReturnType<typeof render>;
+    sidebar: ReturnType<typeof within>;
+    analysisId: string;
+    go: (hash: string) => Promise<void>;
+  }) => Promise<void>) => {
     const media = jest.spyOn(window, 'matchMedia').mockImplementation(query => ({
       matches: query === '(min-width: 1152px)', media: query, onchange: null,
       addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {},
       dispatchEvent: () => false,
     }));
-    const blobs: Blob[] = [];
-    const originalCreate = URL.createObjectURL, originalRevoke = URL.revokeObjectURL;
-    URL.createObjectURL = jest.fn(blob => { blobs.push(blob as Blob); return 'blob:wp06'; });
-    URL.revokeObjectURL = jest.fn();
-    const anchor = jest.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     const go = async (hash: string) => {
       // Old hashes are resolved at App entry; exercise their actual controls
       // here without inventing a live hashchange router.
@@ -1959,6 +1961,14 @@ describe('G-APP-004 real App entry → production Worker', () => {
         r.type === 'success' && r.resultType === 'netlog-dataset');
       const analysisId = (indexed?.payload as { analysisId: string }).analysisId;
       expect(analysisId).toBeTruthy();
+      await run({ view, sidebar, analysisId, go });
+    } finally {
+      media.mockRestore();
+    }
+  };
+
+  it('WP06 Dataset navigation preserves event evidence and source return context', async () => {
+    await withWp06Dataset(async ({ view, sidebar, analysisId, go }) => {
       for (const name of ['诊断概览', '请求生命周期', '证据链', '专家分析', '原始证据', '事件列表', 'Source Chain', 'DNS / Resolver', '代理 / PAC', 'SSL / TLS', 'HTTP/2 / QUIC', 'Sockets / 缓存']) {
         expect(sidebar.getByRole('button', { name })).toBeInTheDocument();
       }
@@ -2019,12 +2029,18 @@ describe('G-APP-004 real App entry → production Worker', () => {
       expect(requests.some(r => r.type === 'get-netlog-event-detail' && r.payload.eventId === 20)).toBe(true);
       fireEvent.keyDown(detail, { key: 'Escape' });
       await waitFor(() => expect(within(row).getByRole('button', { name: /查\s*看/ })).toHaveFocus());
+    });
+  }, 120000);
 
+  it('WP06 DNS state preserves source return context', async () => {
+    await withWp06Dataset(async ({ view, sidebar }) => {
       fireEvent.click(sidebar.getByRole('button', { name: 'DNS / Resolver' }));
       expect(sidebar.getByRole('button', { name: 'DNS / Resolver' })).toHaveAttribute('aria-current', 'page');
       await screen.findByText('DNS task results');
       fireEvent.click(findContractElement<HTMLElement>(view.container, '.ant-pagination-item-2')!);
       await waitFor(() => expect(requests.some(r => r.type === 'get-netlog-dns-state' && r.payload.statePage?.pages.taskResults === 2)).toBe(true));
+      await waitFor(() => expect(responses.some(r => r.type === 'success' && r.resultType === 'netlog-dns-state'
+        && JSON.stringify(r.payload).includes('"sourceId":158'))).toBe(true));
       const dnsSource = (await activeView('.netlog-network-state-panel').findAllByRole('button', { name: 'source#158' }))[0];
       await userEvent.click(dnsSource);
       await screen.findByPlaceholderText('sourceId');
@@ -2034,19 +2050,34 @@ describe('G-APP-004 real App entry → production Worker', () => {
       await activeView('.netlog-network-state-panel').findAllByRole('button', { name: 'source#158' });
       expect(window.location.hash).toBe('#netlog/expert/network-state');
       expect(findContractElement(view.container, '.ant-pagination-item-active')?.getAttribute('title')).toBe('2');
+    });
+  }, 120000);
+
+  it.each([
+    { name: 'proxy, sockets and cache', checks: [
+      ['代理 / PAC', 'netlog-proxy-state', 'proxy.example.test'],
+      ['Sockets', 'netlog-sockets-state', '"sourceId":70'],
+      ['Cache', 'netlog-cache-state', '"sourceId":7'],
+    ] },
+    { name: 'protocols and stream pool', checks: [
+      ['HTTP/2', 'netlog-http2-state', '"sourceId":80'],
+      ['QUIC', 'netlog-quic-state', '"sourceId":90'],
+      ['Alt-Svc', 'netlog-alt-svc-state', 'example.test'],
+      ['Stream Pool', 'netlog-stream-pool-state', '"sourceId":100'],
+    ] },
+    { name: 'reporting, modules and prerender', checks: [
+      ['Reporting', 'netlog-reporting-state', '"sourceId":120'],
+      ['Modules', 'netlog-modules-state', 'synthetic-module'],
+      ['Prerender', 'netlog-prerender-state', '"sourceId":140'],
+    ] },
+  ])('WP06 expert state responses preserve Dataset evidence for $name', async ({ checks }) => {
+    await withWp06Dataset(async ({ sidebar }) => {
       const stateResponses = responses;
-      for (const [label, resultType, marker] of [
-        ['DNS', 'netlog-dns-state', '"sourceId":158'], ['代理 / PAC', 'netlog-proxy-state', 'proxy.example.test'],
-        ['Sockets', 'netlog-sockets-state', '"sourceId":70'], ['Cache', 'netlog-cache-state', '"sourceId":7'],
-        ['HTTP/2', 'netlog-http2-state', '"sourceId":80'], ['QUIC', 'netlog-quic-state', '"sourceId":90'],
-        ['Alt-Svc', 'netlog-alt-svc-state', 'example.test'], ['Stream Pool', 'netlog-stream-pool-state', '"sourceId":100'],
-        ['Reporting', 'netlog-reporting-state', '"sourceId":120'], ['Modules', 'netlog-modules-state', 'synthetic-module'],
-        ['Prerender', 'netlog-prerender-state', '"sourceId":140'],
-      ]) {
+      for (const [label, resultType, marker] of checks) {
         // This is handler/Worker evidence in JSDOM; physical pointer hit
         // testing belongs to the separate desktop-browser acceptance.
         const sidebarLabels: Record<string, string> = {
-          DNS: 'DNS / Resolver', Sockets: 'Sockets / 缓存', 'HTTP/2': 'HTTP/2 / QUIC',
+          Sockets: 'Sockets / 缓存', 'HTTP/2': 'HTTP/2 / QUIC',
         };
         const controls = label === 'QUIC' || label === 'Cache'
           ? within(screen.getByRole('group', { name: '当前模块视图' }))
@@ -2058,6 +2089,11 @@ describe('G-APP-004 real App entry → production Worker', () => {
         if (response?.type !== 'success') throw new Error('Expert state response missing');
         expect(JSON.stringify(response.payload)).toContain(marker);
       }
+    });
+  }, 120000);
+
+  it('WP06 expert pages remain reachable', async () => {
+    await withWp06Dataset(async ({ sidebar, go }) => {
       await go('#netlog/expert/timeline');
       await screen.findByLabelText('选择 Timeline 时间窗口');
       await go('#ssl-protocol');
@@ -2070,30 +2106,41 @@ describe('G-APP-004 real App entry → production Worker', () => {
       expect(sidebar.getByRole('button', { name: '完整诊断报告' })).toHaveAttribute('aria-current', 'page');
       await go('#raw-evidence');
       await screen.findByText(/NetLog Dataset Raw Evidence/);
-      await go('#netlog/expert/data-loaded');
-      await screen.findByText('Dataset 已接管专家证据视图');
-      for (const label of ['JSON 数据', 'CSV 请求列表', '专家证据包']) {
-        await userEvent.click(activeView('.result-navigation__actions').getByRole('button', { name: /导出报告/ }));
-        const menuItem = await screen.findByRole('menuitem', { name: new RegExp(label) });
-        await waitFor(() => expect(findContractAncestor(menuItem, '.ant-dropdown')).not.toHaveClass('ant-dropdown-hidden'));
-        fireEvent.click(menuItem);
-        const preview = await screen.findByRole('dialog', { name: /导出预览/ }, { timeout: 15000 });
-        expect(preview.textContent).toContain(label === '专家证据包' ? '完整专家证据包' : label === 'JSON 数据' ? 'JSON' : 'CSV');
-        await userEvent.click(within(preview).getByRole('button', { name: /下载/ }));
-        const text = await readFile(blobs[blobs.length - 1] as File);
-        const exportMatches = label === 'JSON 数据'
-          ? JSON.parse(text).overview.totalEvents === 265
-          : label === 'CSV 请求列表'
-            ? text.includes('example.test/wp06')
-            : ['Dataset 状态：ready', 'DNS', 'QUIC', 'HTTP/2', 'Sockets', 'Cache', 'Timeline', 'Modules', 'Prerender',
-              String(maskEvidenceValue(analysisId)), 'dns-9.example.test'].every(marker => text.includes(marker));
-        expect(exportMatches).toBe(true);
-        await userEvent.click(within(preview).getByRole('button', { name: /取\s*消/ }));
-        await waitFor(() => expect(screen.queryByRole('dialog', { name: /导出预览/ })).toBeNull());
-      }
-      expect(mockClient.getWorkerResourceState(analysisId)).toBe('available');
+    });
+  }, 120000);
+
+  it('WP06 Dataset exports preserve expert evidence', async () => {
+    const blobs: Blob[] = [];
+    const originalCreate = URL.createObjectURL, originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = jest.fn(blob => { blobs.push(blob as Blob); return 'blob:wp06'; });
+    URL.revokeObjectURL = jest.fn();
+    const anchor = jest.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    try {
+      await withWp06Dataset(async ({ analysisId, go }) => {
+        await go('#netlog/expert/data-loaded');
+        await screen.findByText('Dataset 已接管专家证据视图');
+        for (const label of ['JSON 数据', 'CSV 请求列表', '专家证据包']) {
+          await userEvent.click(activeView('.result-navigation__actions').getByRole('button', { name: /导出报告/ }));
+          const menuItem = await screen.findByRole('menuitem', { name: new RegExp(label) });
+          await waitFor(() => expect(findContractAncestor(menuItem, '.ant-dropdown')).not.toHaveClass('ant-dropdown-hidden'));
+          fireEvent.click(menuItem);
+          const preview = await screen.findByRole('dialog', { name: /导出预览/ }, { timeout: 15000 });
+          expect(preview.textContent).toContain(label === '专家证据包' ? '完整专家证据包' : label === 'JSON 数据' ? 'JSON' : 'CSV');
+          await userEvent.click(within(preview).getByRole('button', { name: /下载/ }));
+          const text = await readFile(blobs[blobs.length - 1] as File);
+          const exportMatches = label === 'JSON 数据'
+            ? JSON.parse(text).overview.totalEvents === 265
+            : label === 'CSV 请求列表'
+              ? text.includes('example.test/wp06')
+              : ['Dataset 状态：ready', 'DNS', 'QUIC', 'HTTP/2', 'Sockets', 'Cache', 'Timeline', 'Modules', 'Prerender',
+                String(maskEvidenceValue(analysisId)), 'dns-9.example.test'].every(marker => text.includes(marker));
+          expect(exportMatches).toBe(true);
+          await userEvent.click(within(preview).getByRole('button', { name: /取\s*消/ }));
+          await waitFor(() => expect(screen.queryByRole('dialog', { name: /导出预览/ })).toBeNull());
+        }
+        expect(mockClient.getWorkerResourceState(analysisId)).toBe('available');
+      });
     } finally {
-      media.mockRestore();
       anchor.mockRestore();
       URL.createObjectURL = originalCreate;
       URL.revokeObjectURL = originalRevoke;

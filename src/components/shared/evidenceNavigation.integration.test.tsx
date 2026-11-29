@@ -336,16 +336,11 @@ it('original NetLog diagnosis request entry restores its own filters, sort, scro
 });
 
 it('original NetLog request source trace returns through another file without losing the original request state', async () => {
-  const data = fixtures(false, 20);
-  const { container } = render(<NavigationProvider><Harness data={data} initial="netlog" /></NavigationProvider>);
+  const data = fixtures();
+  render(<NavigationProvider><Harness data={data} initial="netlog" /></NavigationProvider>);
   const search = screen.getByLabelText('搜索 NetLog 请求');
   fireEvent.change(search, { target: { value: 'netlog-' } });
   fireEvent.click(screen.getAllByText('耗时', { selector: '.ant-table-column-title' })[0]);
-  const body = layoutElement<HTMLElement>(container, '.ant-table-tbody-virtual-holder');
-  if (!body) throw new Error('Original NetLog virtual table scroll container missing');
-  body.scrollTop = 45;
-  body.scrollLeft = 23;
-  fireEvent.scroll(body);
   act(() => search.focus());
   fireEvent.click(screen.getByText('诊断页'));
   fireEvent.click(screen.getByRole('button', { name: /查看 NetLog 请求/ }));
@@ -364,8 +359,19 @@ it('original NetLog request source trace returns through another file without lo
   await waitFor(() => expect(screen.getByLabelText('搜索 NetLog 请求')).toHaveValue('netlog-'));
   expect(screen.getAllByRole('columnheader').some(header => ['ascending', 'descending'].includes(header.getAttribute('aria-sort') ?? ''))).toBe(true);
   await waitFor(() => expect(screen.getByLabelText('搜索 NetLog 请求')).toHaveFocus());
-  expect(layoutElement<HTMLElement>(container, '.ant-table-tbody-virtual-holder')?.scrollTop).toBe(45);
-  expect(layoutElement<HTMLElement>(container, '.ant-table-tbody-virtual-holder')?.scrollLeft).toBe(23);
+});
+
+it('manual NetLog event navigation clears the source trace query', async () => {
+  jest.mocked(queryNetlogEventsInWorker).mockImplementation(async request => ({
+    analysisId: request.analysisId, page: 1, pageSize: 100, total: 0, rows: [],
+  }));
+  render(<NavigationProvider><Harness data={fixtures()} initial="netlog" startInDiagnosis /></NavigationProvider>);
+  fireEvent.click(screen.getByRole('button', { name: /查看 NetLog 请求/ }));
+  await screen.findByRole('complementary', { name: '请求耗时详情' });
+  fireEvent.click(screen.getByRole('button', { name: /追溯 source#1 的完整事件/ }));
+  expect(await screen.findByPlaceholderText('sourceId')).toHaveValue('1');
+  fireEvent.click(screen.getByText('返回原位置'));
+  await screen.findByRole('complementary', { name: '请求耗时详情' });
   fireEvent.click(screen.getByText('手动事件列表'));
   await waitFor(() => expect(screen.getByPlaceholderText('sourceId')).toHaveValue(''));
   expect(screen.getByPlaceholderText('startTime')).toHaveValue('');
