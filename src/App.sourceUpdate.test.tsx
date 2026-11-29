@@ -498,7 +498,11 @@ describe('G-APP-004 real App entry → production Worker', () => {
 
   async function startFourPathDataset(sidebar: HTMLElement) {
     fireEvent.click(within(sidebar).getByRole('button', { name: 'Data Loaded' }));
-    fireEvent.click(await activeView('.netlog-workbench-content').findByRole('button', { name: '启动 Dataset 索引' }));
+    // Flush the lazy expert view on the first visit before querying its controls.
+    await act(async () => {
+      await import('./components/netlog/ExpertAnalysisTab');
+    });
+    fireEvent.click(activeView('.netlog-workbench-content').getByRole('button', { name: '启动 Dataset 索引' }));
     await screen.findByText('Dataset 已接管专家证据视图', {}, { timeout: 15000 });
   }
 
