@@ -11,6 +11,7 @@ import {
 } from './harWaterfall';
 
 function entry(overrides: Partial<HarRequestEntry>): HarRequestEntry {
+  const timings = overrides.timings ?? { blocked: 0, dns: 0, connect: 0, ssl: 0, send: 0, wait: 100, receive: 0 };
   return {
     id: 1,
     name: 'request',
@@ -47,11 +48,25 @@ function entry(overrides: Partial<HarRequestEntry>): HarRequestEntry {
         request: { method: 'GET', url: 'https://example.test/', headers: [] },
         response: { status: overrides.status ?? 200, headers: [], content: {} },
         time: overrides.time ?? 100,
-        timings: { send: 0, wait: 0, receive: 0 },
+        timings,
       }] },
     }).entries[0].standard,
   };
 }
+
+it('labels a known connect duration as unsplit when ssl attribution is unavailable', () => {
+  // Missing TLS attribution is unknown; HAR's explicit ssl=-1 is not applicable.
+  const request = parseHar({ log: { entries: [{
+    request: { method: 'GET', url: 'https://example.test/' },
+    response: { status: 200 },
+    time: 60, timings: { blocked: 0, dns: 0, connect: 50, send: 0, wait: 10, receive: 0 },
+  }] } }).entries[0];
+  expect(getHarWaterfallSegments(request)).toContainEqual(expect.objectContaining({
+    key: 'tcp',
+    label: 'Connection (unsplit)',
+    durationMs: 50,
+  }));
+});
 
 describe('harWaterfall', () => {
   it('uses adaptive 1/2/5 millisecond ticks', () => {

@@ -540,11 +540,16 @@ export interface TimelineStateView {
     sourcePage: number;
     errorPage: number;
   };
+  timeCoverage: {
+    timedEventCount: number;
+    untimedEventCount: number;
+  };
   timeTickOffset?: number;
   timeRange: {
     start: number;
     end: number;
     duration: number;
+    available: boolean;
   };
   bucketSizeMs: number;
   buckets: Array<{
@@ -563,8 +568,8 @@ export interface TimelineStateView {
     errorCount: number;
     firstEventId: number;
     lastEventId: number;
-    firstTime: number;
-    lastTime: number;
+    firstTime?: number;
+    lastTime?: number;
   }>;
   notableEvents: Array<NetlogStateTrace & {
     sourceTypeName: string;

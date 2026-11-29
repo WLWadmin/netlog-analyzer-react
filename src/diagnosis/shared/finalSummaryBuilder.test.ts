@@ -1,4 +1,4 @@
-import { buildFinalDiagnosisSummary } from './finalSummaryBuilder';
+import { buildFinalDiagnosisSummary, getNetlogFindings } from './finalSummaryBuilder';
 import { buildHarDiagnosisSummary } from './fromHar';
 import { buildTroubleshootingPlan } from './troubleshootingSop';
 import { buildNetlogDiagnosisSummary } from './fromNetlog';
@@ -53,12 +53,25 @@ it('counts the union of overlapping request scopes in final clusters', () => {
   const result = buildFinalDiagnosisSummary(summary(cards), 'netlog');
   expect(result.rootCauseClusters[0].affectedRequestCount).toBe(35);
 });
+it('does not confirm a derived failure even when it carries an object ID', () => {
+  const result = buildFinalDiagnosisSummary(summary([card({
+    confidence: 'high',
+    evidence: [
+      { label: '候选解释', value: 'ERR_CONNECTION_RESET', source: 'derived', sourceIds: [9] },
+      { label: '原始配置', value: 'DIRECT', source: 'netlog', sourceIds: [9] },
+    ],
+  })]), 'netlog');
+  expect(result.headline[0].kind).not.toBe('confirmed');
+});
 it('preserves the cross-source lower bound in final clusters', () => {
   const cards = [
     card({ id: 'har-1', source: 'har', conclusion: 'example.test DNS 失败', relatedRequestIds: [1, 2], scope: { type: 'single-domain', summary: '影响 2 个请求', affectedRequestCount: 2 } }),
     card({ id: 'netlog-3', source: 'netlog', conclusion: 'example.test DNS 失败', relatedRequestIds: [3, 4], scope: { type: 'single-domain', summary: '影响 2 个请求', affectedRequestCount: 2 } }),
   ];
-  cards.forEach(item => { item.timeRange = { startMs: 1000, endMs: 1200, clock: 'relative' }; });
+  cards.forEach(item => {
+    item.timeRange = { startMs: 1000, endMs: 1200, clock: 'relative' };
+    item.evidence.push({ label: '共同解析 source', value: 'source#9', source: 'netlog', sourceIds: [9] });
+  });
   const result = buildFinalDiagnosisSummary(summary(cards), 'combined');
   expect(result.rootCauseClusters[0]).toMatchObject({ affectedRequestCount: 2, requestCountIsLowerBound: true });
   expect(result.rootCauseClusters[0].summary).toContain('至少 2 个请求');
@@ -322,6 +335,15 @@ describe('buildFinalDiagnosisSummary', () => {
     expect(result.missingInfo.some(item => item.id === 'har-needs-netlog')).toBe(true);
   });
 
+  it('never promotes a manually high-confidence card from an incomplete capture to confirmed', () => {
+    const input = summary([card({
+      confidence: 'high', severity: 'critical', relatedRequestIds: [1],
+      evidence: [{ label: '错误码', value: 'ERR_NAME_NOT_RESOLVED', source: 'netlog', requestIds: [1] }],
+    })]);
+    input.quality.dataIncomplete = true;
+    expect(buildFinalDiagnosisSummary(input, 'netlog').headline[0].kind).toBe('symptom-only');
+  });
+
   it('Combined 双源吻合时输出已确认结论', () => {
     const result = buildFinalDiagnosisSummary({
       ...summary([
@@ -332,7 +354,7 @@ describe('buildFinalDiagnosisSummary', () => {
           title: 'HAR 失败请求与 NetLog DNS 失败吻合',
           evidence: [
             { label: 'HAR 失败请求', value: 'api.example.com', source: 'har', originalSource: 'har' },
-            { label: 'NetLog DNS 错误', value: 'ERR_NAME_NOT_RESOLVED', source: 'netlog', originalSource: 'netlog' },
+            { label: 'NetLog DNS 错误', value: 'ERR_NAME_NOT_RESOLVED', source: 'netlog', originalSource: 'netlog', requestIds: [1], fieldPath: 'params.net_error' },
           ],
         }),
       ]),
@@ -389,8 +411,22 @@ describe('buildFinalDiagnosisSummary', () => {
 
     expect(result.rootCauseClusters[0].id).toContain('episode-dns');
     expect(result.rootCauseClusters[0].summary).toContain('DNS 解析失败');
-    expect(result.rootCauseClusters[0].affectedRequestCount).toBe(2);
+    // Same domain/category without an object association must remain separate.
+    expect(result.rootCauseClusters[0].affectedRequestCount).toBe(1);
+    expect(result.rootCauseClusters.filter(cluster => cluster.category === 'dns')).toHaveLength(2);
     expect(result.rootCauseClusters.map(cluster => cluster.id)).toContainEqual(expect.stringContaining('episode-tls'));
+  });
+
+  it('keeps three independent same-category incidents in the top three and the full list', () => {
+    const cards = [1, 2, 3, 4].map(id => card({
+      id: `independent-${id}`, source: 'netlog', category: 'dns', severity: 'critical',
+      relatedRequestIds: [id],
+      evidence: [{ label: '错误码', value: 'ERR_NAME_NOT_RESOLVED', source: 'netlog', requestIds: [id] }],
+    }));
+    const result = buildFinalDiagnosisSummary(summary(cards), 'netlog');
+    expect(result.headline).toHaveLength(3);
+    expect(result.rootCauseClusters).toHaveLength(4);
+    expect(new Set(result.headline.flatMap(item => item.relatedCardIds)).size).toBe(3);
   });
 
   it('Combined HAR TTFB 慢但无 NetLog 网络错误不能输出 confirmed', () => {
@@ -835,6 +871,51 @@ describe('buildFinalDiagnosisSummary', () => {
     expect(result.headline[0].kind).toBe('confirmed');
   });
 
+  it.each([
+    {
+      id: 'error-with-text-host-only',
+      conclusion: 'api.example.com 对应请求出现 ERR_CONNECTION_RESET',
+    },
+    {
+      id: 'error-with-keyword-navigation-only',
+      conclusion: 'NetLog 中检测到 ERR_CONNECTION_RESET',
+      navigationTarget: { tab: 'events' as const, keyword: 'api.example.com' },
+    },
+  ])('NetLog 错误只有文本或关键词关联时不能输出 confirmed: $id', overrides => {
+    const result = buildFinalDiagnosisSummary(summary([
+      card({
+        category: 'connect',
+        severity: 'critical',
+        confidence: 'high',
+        title: '连接被重置',
+        evidence: [
+          { label: '错误码', value: 'ERR_CONNECTION_RESET', source: 'netlog' },
+        ],
+        ...overrides,
+      }),
+    ]), 'netlog');
+
+    expect(result.headline[0].kind).toBe('highly-likely');
+    expect(result.headline[0].userFacingSummary).not.toContain('已确认');
+  });
+
+  it('失败文本与无关 ID 分属不同证据时不能输出 confirmed', () => {
+    const result = buildFinalDiagnosisSummary(summary([
+      card({
+        category: 'connect',
+        severity: 'critical',
+        confidence: 'high',
+        title: '连接被重置',
+        evidence: [
+          { label: '错误码', value: 'ERR_CONNECTION_RESET', source: 'netlog' },
+          { label: '其他事件', value: '已采集 source', source: 'netlog', sourceIds: [1001], eventIds: ['2001'] },
+        ],
+      }),
+    ]), 'netlog');
+
+    expect(result.headline[0].kind).toBe('highly-likely');
+  });
+
   it('按综合评分排序而不是只看严重程度', () => {
     const result = buildFinalDiagnosisSummary(summary([
       card({
@@ -879,7 +960,7 @@ describe('buildFinalDiagnosisSummary', () => {
     expect(result.missingInfo.length).toBeGreaterThan(0);
   });
 
-  it('代理场景优先输出关闭代理验证和代理白名单行动', () => {
+  it('代理配置和未关联错误码只提示 IT 核验代理', () => {
     const result = buildFinalDiagnosisSummary(summary([
       card({
         id: 'proxy-card',
@@ -899,9 +980,8 @@ describe('buildFinalDiagnosisSummary', () => {
 
     const userGroup = result.actionPlan.find(group => group.role === 'user');
     const itGroup = result.actionPlan.find(group => group.role === 'it');
-    expect(userGroup?.actions[0]?.title).toBe('临时关闭代理/VPN后重试');
-    expect(itGroup?.actions.some(action => action.title === '检查 PAC、代理服务器和域名白名单')).toBe(true);
-    expect(userGroup?.actions.some(action => action.title === '先做直连对比')).toBe(false);
+    expect(userGroup?.actions ?? []).toEqual([]);
+    expect(itGroup?.actions.some(action => action.title === '检查 PAC 和 CONNECT 隧道')).toBe(true);
   });
 
   it('未检测到代理时不输出直连对比行动', () => {
@@ -926,7 +1006,7 @@ describe('buildFinalDiagnosisSummary', () => {
     expect(userActions.some(action => action.title === '临时关闭代理/VPN后重试')).toBe(false);
   });
 
-  it('只要检测到正向代理环境，就把代理对比放在其他故障动作之前', () => {
+  it('只有代理配置时优先验证明确的 DNS 异常', () => {
     const result = buildFinalDiagnosisSummary(summary([
       card({
         id: 'proxy-environment-card',
@@ -950,8 +1030,7 @@ describe('buildFinalDiagnosisSummary', () => {
     ]), 'netlog');
 
     const userActions = result.actionPlan.find(group => group.role === 'user')?.actions || [];
-    expect(userActions[0]?.title).toBe('临时关闭代理/VPN后重试');
-    expect(userActions[0]?.sourceCardId).toBe('proxy-environment-card');
+    expect(userActions.some(action => action.sourceCardId === 'proxy-environment-card')).toBe(false);
     expect(userActions.some(action => action.title === '切换网络验证 DNS')).toBe(true);
   });
 
@@ -1068,38 +1147,49 @@ describe('buildFinalDiagnosisSummary', () => {
       .toBeGreaterThan(userActions.findIndex(action => action.title === '切换网络验证路径相关性'));
   });
 
-  it('代理配置场景优先做代理对比，再核对连接端点和路径相关性', () => {
+  it('同请求的代理证据保留具体异常与受控验证动作', () => {
     const result = buildFinalDiagnosisSummary(summary([
       card({
-        id: 'proxy-primary-card',
+        id: 'netlog-proxy-request-27',
         category: 'proxy',
         severity: 'critical',
         confidence: 'high',
-        title: '检测到代理导致请求失败',
-        conclusion: '当前配置了代理，代理决策链路失败',
+        title: '请求记录代理路径失败',
+        conclusion: '该请求选择代理并记录 ERR_PROXY_CONNECTION_FAILED',
+        relatedRequestIds: [27],
         evidence: [
-          { label: '代理模式', value: 'pac_script', source: 'netlog' },
-          { label: 'PAC 地址', value: 'https://proxy.example.com/proxy.pac', source: 'netlog' },
-          { label: '错误码', value: '-100', source: 'netlog' },
-          { label: '错误码', value: '-173', source: 'netlog' },
-          { label: '问题域名', value: 'pcnfy7i3x66l.feishu.cn', source: 'netlog' },
-          { label: '问题域名', value: 'open.feishu.cn', source: 'netlog' },
-          { label: '问题域名', value: 'lf-package-cn.feishucdn.com', source: 'netlog' },
+          { label: '请求 URL', value: 'https://example.test/api', source: 'netlog', requestIds: [27] },
+          { label: '代理选择', value: 'PROXY proxy.example.test:8080', source: 'netlog', eventIds: ['35'] },
+          { label: '错误码', value: 'ERR_PROXY_CONNECTION_FAILED (-130)', source: 'netlog', requestIds: [27] },
         ],
-        actions: [],
+        actions: [{ role: 'user', title: '关闭自用代理后重试同一目标', detail: '仅对自己管理且允许关闭的代理执行，并恢复原设置。', risk: 'needs-approval' }],
       }),
     ]), 'netlog');
 
     const userActions = result.actionPlan.find(group => group.role === 'user')?.actions || [];
-    expect(userActions[0]?.title).toBe('临时关闭代理/VPN后重试');
-    expect(userActions[1]?.title).toBe('核对连接端点和失败阶段');
-    expect(userActions[2]?.title).toBe('切换网络验证路径相关性');
-    expect(userActions[1]?.detail).toContain('-100');
-    expect(userActions[1]?.detail).toContain('-173');
-    expect(userActions[1]?.detail.indexOf('-100')).toBeLessThan(userActions[1]?.detail.indexOf('-173'));
-    expect(userActions[1]?.detail).toContain('pcnfy7i3x66l.feishu.cn');
-    expect(userActions[1]?.detail).toContain('open.feishu.cn');
-    expect(userActions[1]?.detail).toContain('lf-package-cn.feishucdn.com');
+    expect(userActions.some(action => action.title === '临时关闭代理/VPN后重试')).toBe(false);
+    expect(result.headline[0]).toMatchObject({
+      kind: 'symptom-only',
+      primaryAction: { title: '关闭自用代理后重试同一目标', risk: 'needs-approval' },
+    });
+  });
+
+  it('keeps the request-level proxy conclusion in place of a duplicate single-request error', () => {
+    const generic = card({
+      id: 'netlog-5', category: 'proxy', title: 'ERR_PROXY_CONNECTION_FAILED (-130)',
+      scope: { type: 'single-request', summary: '影响 1 个请求', affectedRequestCount: 1 },
+      relatedRequestIds: [8],
+    });
+    const scoped = card({
+      ...generic, id: 'netlog-proxy-request-8', title: '请求记录代理路径失败',
+      evidence: [{ label: '请求终态错误', value: 'ERR_PROXY_CONNECTION_FAILED (-130)', source: 'netlog', requestIds: [8] }],
+    });
+    const other = card({ ...generic, id: 'netlog-6', relatedRequestIds: [9] });
+    const result = buildFinalDiagnosisSummary(summary([generic, scoped, other]), 'netlog');
+    const displayed = getNetlogFindings(result).flatMap(finding => finding.relatedCardIds);
+    expect(displayed).toEqual(expect.arrayContaining([scoped.id, other.id]));
+    expect(displayed).not.toContain(generic.id);
+    expect(result.expertCards).toContainEqual(expect.objectContaining({ id: generic.id }));
   });
 
   it('缺失信息包含常规网络排查信息收集项', () => {

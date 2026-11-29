@@ -1,3 +1,4 @@
+import { capturedOSFromMetadata } from './capturedOS';
 import { SLOW_REQUEST_MS } from '../../constants/analysisThresholds';
 import { EVENT_TYPES, SOURCE_TYPES, PHASE } from './constants';
 import { classifySslIssueCategory } from './errorClassifier';
@@ -34,7 +35,8 @@ import {
 } from './diagnosticRules';
 import { createRequestAccumulator } from './requestAccumulator';
 import { createDiagnosticContextIndexBuilder } from './diagnosticContextIndex';
-import { checkNetlogEvent, createFileQualityCollector, FileQualityError } from '../shared/fileQuality';
+import { createNetlogEventQuality } from './eventQuality';
+import { readNetlogTime } from '../shared/fileQuality';
 import { isRecord } from '../shared/rootFormatGuard';
 
 const MAX_EVENTS_PREVIEW = 20_000;
@@ -545,7 +547,8 @@ function isKeyEvent(evt: ParsedEvent): boolean {
 
 export function createNetlogStreamingAnalyzer(options: NetlogStreamingAnalyzerOptions = {}) {
   const result = createEmptyResult();
-  const quality = createFileQualityCollector('netlog');
+  const quality = createNetlogEventQuality();
+  let seenEvents = 0;
   let eventNames: Record<number, string> = { ...(options.eventNames || {}) };
   let sourceNames: Record<number, string> = { ...(options.sourceNames || {}) };
     const requestAccumulator = createRequestAccumulator();
@@ -632,10 +635,13 @@ export function createNetlogStreamingAnalyzer(options: NetlogStreamingAnalyzerOp
     diagnostics: emptyDiagnostics,
   };
 
+  const capturedMetadata: NetlogStreamingMetadata = {};
   const applyMetadata = (metadata: NetlogStreamingMetadata) => {
+    Object.assign(capturedMetadata, metadata);
+    result.capturedOS = capturedOSFromMetadata(capturedMetadata);
     if (metadata.constants) {
-      const timeTickOffset = Number(metadata.constants.timeTickOffset);
-      if (Number.isFinite(timeTickOffset)) {
+      const timeTickOffset = readNetlogTime(metadata.constants.timeTickOffset);
+      if (timeTickOffset !== undefined) {
         result.timeTickOffset = timeTickOffset;
         result.netlogClockContext = {
           kind: 'time-tick-offset',
@@ -723,16 +729,18 @@ export function createNetlogStreamingAnalyzer(options: NetlogStreamingAnalyzerOp
     if (sourceTypeName === 'UNKNOWN_SRC' && rawSourceType !== undefined) unknownSourceTypes.add(rawSourceType);
   };
 
-  const accept = (rawEvent: unknown, eventId = meta.parsedEvents, eventRoot = '$.events') => {
-    if (!checkNetlogEvent(quality, rawEvent, eventId, eventRoot)) {
-      throw new FileQualityError(quality.finish('partial'));
-    }
+  const accept = (rawEvent: unknown, eventId = seenEvents, eventRoot = '$.events') => {
+    seenEvents += 1;
+    if (!quality.accept(rawEvent, eventId, eventRoot)) return;
+    // The guard has checked critical fields, without replacing malformed values.
+    if (!isRecord(rawEvent)) return;
     const sourceType = typeof rawEvent.source?.type === 'number' ? rawEvent.source.type : rawEvent.source_type ?? 0;
     const sourceId = typeof rawEvent.source?.id === 'number' ? rawEvent.source.id : rawEvent.source_id ?? 0;
     const phase = typeof rawEvent.phase === 'number' ? rawEvent.phase : 0;
     const typeName = eventNames[rawEvent.type] || EVENT_TYPES[rawEvent.type] || `UNKNOWN_${rawEvent.type}`;
     const sourceTypeName = sourceNames[sourceType] || SOURCE_TYPES[sourceType] || 'UNKNOWN_SRC';
     const parsed: ParsedEvent = {
+      originalEventId: eventId,
       time: Number(rawEvent.time),
       type: rawEvent.type,
       typeName,
@@ -846,8 +854,8 @@ export function createNetlogStreamingAnalyzer(options: NetlogStreamingAnalyzerOp
     }
   };
 
-  const finish = (): StreamingAnalyzerOutput => {
-    result.qualityReport = quality.finish('partial');
+  const finish = (scanComplete = true): StreamingAnalyzerOutput => {
+    result.qualityReport = quality.finish(scanComplete);
     result.uniqueSources = sourceIds.size;
       result.diagnosticContextIndex = diagnosticContextIndex.finish();
       result.eventCategoryStats = Object.fromEntries(
@@ -865,6 +873,7 @@ export function createNetlogStreamingAnalyzer(options: NetlogStreamingAnalyzerOp
     const requestOutput = requestAccumulator.finish();
     result.urlRequests = requestOutput.requests;
     result.connectionFailures = requestOutput.connectionFailures;
+    quality.restrict(result);
     result.protocols = countRequestProtocols(result.urlRequests);
 
     meta.diagnostics = {
@@ -920,6 +929,8 @@ export function createNetlogStreamingAnalyzer(options: NetlogStreamingAnalyzerOp
         result.info.push(buildCleanAssessmentIssue());
       }
 
+    quality.restrict(result);
+    result.totalEvents = seenEvents;
     return { result, eventsPreview, meta };
   };
 

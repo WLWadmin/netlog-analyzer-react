@@ -1,4 +1,4 @@
-import { buildEvidenceNavigationTargets } from './evidenceNavigation';
+import { buildEvidenceNavigationTargets, buildNetlogEventNavigationHint } from './evidenceNavigation';
 import type { DiagnosticCard } from './types';
 
 function makeCard(overrides: Partial<DiagnosticCard>): DiagnosticCard {
@@ -18,6 +18,16 @@ function makeCard(overrides: Partial<DiagnosticCard>): DiagnosticCard {
 }
 
 describe('evidenceNavigation', () => {
+  it('数字 eventId 精确定位，复合 ID 降级为 source 与事件类型', () => {
+    expect(buildNetlogEventNavigationHint('42')).toEqual({
+      scrollTo: { type: 'event', id: 42 },
+    });
+    expect(buildNetlogEventNavigationHint('7:SSL_CONNECT_JOB')).toEqual({
+      sourceId: '7',
+      eventType: 'SSL_CONNECT_JOB',
+    });
+  });
+
   it('使用 relatedSourceIds 跳转 NetLog source，不把 relatedEventIds 当 sourceId', () => {
     const withSourceIds = buildEvidenceNavigationTargets(makeCard({
       relatedSourceIds: [101],
@@ -31,7 +41,10 @@ describe('evidenceNavigation', () => {
       relatedEventIds: ['7'],
     }));
 
-    expect(withOnlyEventIds.some(target => target.kind === 'events')).toBe(false);
+    expect(withOnlyEventIds.find(target => target.kind === 'events')?.intent).toMatchObject({
+      scrollTo: { type: 'event', id: 7 },
+    });
+    expect(withOnlyEventIds.find(target => target.kind === 'events')?.intent.filters).toBeUndefined();
   });
 
   it('保持 combined 请求证据默认回到 HAR 的既有合同', () => {

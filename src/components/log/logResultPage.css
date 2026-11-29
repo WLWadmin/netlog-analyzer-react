@@ -193,3 +193,22 @@
   min-width: 0;
   overflow-wrap: anywhere;
 }
+
+.log-evidence-association {
+  padding: 10px 12px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.6;
+  background: var(--bg-elevated);
+  border: 1px solid var(--accent-blue-border);
+  border-radius: var(--radius-control);
+}
+
+.log-result-page [data-focused="true"] {
+  border-color: var(--accent-blue-border);
+}
+
+.log-result-page :is(.log-flow-group-header, .log-flow-step-detail-btn):focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: -2px;
+}

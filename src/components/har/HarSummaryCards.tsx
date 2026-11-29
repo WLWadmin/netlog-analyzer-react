@@ -17,9 +17,10 @@ interface HarSummaryCardsProps {
   onFilterFailed?: () => void;
   onFilterSlow?: () => void;
   onFilterAll?: () => void; // 新增
+  compact?: boolean;
 }
 
-const HarSummaryCards: React.FC<HarSummaryCardsProps> = ({ result, fileSize, onFilterFailed, onFilterSlow, onFilterAll }) => {
+const HarSummaryCards: React.FC<HarSummaryCardsProps> = ({ result, fileSize, onFilterFailed, onFilterSlow, onFilterAll, compact = false }) => {
   const spanCount = getHarSpanCoveredRequestCount(result.entries);
   const partial = result.repairInfo?.repaired || result.qualityReport?.scope === 'partial';
   const coverageLabel = partial ? '已解析请求内覆盖' : '覆盖';
@@ -127,7 +128,7 @@ const HarSummaryCards: React.FC<HarSummaryCardsProps> = ({ result, fileSize, onF
             <SummaryCard
               title={card.title}
               value={card.value}
-              suffix={card.suffix}
+              suffix={compact ? undefined : card.suffix}
               color={card.color}
               valueColor={card.valueColor}
               icon={card.icon}
@@ -137,6 +138,11 @@ const HarSummaryCards: React.FC<HarSummaryCardsProps> = ({ result, fileSize, onF
           </Col>
         ))}
       </Row>
+      <details className="har-statistics-notes">
+        <summary><span><strong>统计口径与文件体积说明</strong><small>传输大小仅计已记录的字节，文件体积不等于下载量。</small></span></summary>
+        {compact ? <dl>{cards.map(card => <div key={card.title}>
+          <dt>{card.title}</dt><dd>{card.suffix}</dd>
+        </div>)}</dl> : null}
       <p className="har-size-explanation">
         {partial && <>统计仅针对已解析请求，不代表原文件全部请求；HAR 文件大小仍为原始文件体积。 </>}
         传输大小仅统计明确记录的传输字节数，缺失时显示未知，不用正文或资源大小推算；资源大小是响应内容大小。HAR 文件还包含请求信息和响应正文，文件体积不等于网络下载量。
@@ -148,6 +154,7 @@ const HarSummaryCards: React.FC<HarSummaryCardsProps> = ({ result, fileSize, onF
         {sizeSummary.bodyCount > 0 && <> 已解析请求中包含 {sizeSummary.bodyCount} 条响应正文。</>}
         {sizeSummary.base64Count > 0 && <> 其中 {sizeSummary.base64Count} 条采用 Base64 编码，会增加保存体积。</>}
       </p>
+      </details>
     </>
   );
 };

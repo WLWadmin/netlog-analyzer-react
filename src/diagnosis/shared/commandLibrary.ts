@@ -50,9 +50,9 @@ export const COMMAND_LIBRARY: TroubleshootingCommand[] = [
     category: 'dns',
     role: 'user',
     title: 'DNS 详细解析（dig）',
-    command: 'dig example.com +short',
+    command: 'dig +time=3 +tries=1 example.com',
     platform: 'macos',
-    description: '使用 dig 命令获取更详细的 DNS 解析信息',
+    description: 'macOS/Linux 使用已安装的 dig 查看 DNS 解析信息；工具不可用时转交 IT',
     expectedResult: '记录响应状态、Answer 和使用的解析器；无 Answer 不自动等于域名不存在',
   },
   {
@@ -78,6 +78,16 @@ export const COMMAND_LIBRARY: TroubleshootingCommand[] = [
 
   // ========== 连通性排查 ==========
   {
+    id: 'conn-tcp443',
+    category: 'connect',
+    role: 'user',
+    title: 'TCP 443 端口连通性测试',
+    command: 'nc -z -v -w 5 example.com 443',
+    platform: 'all',
+    description: '仅检查目标的 TCP 443 端口；需使用已安装的系统工具',
+    expectedResult: '复核连接结果；TCP 连接成功不等于 TLS 或网页访问成功',
+  },
+  {
     id: 'conn-ping',
     category: 'connect',
     role: 'user',
@@ -93,10 +103,10 @@ export const COMMAND_LIBRARY: TroubleshootingCommand[] = [
     category: 'connect',
     role: 'user',
     title: '路由追踪（macOS/Linux）',
-    command: 'traceroute example.com',
+    command: 'traceroute -m 20 -w 1 -q 1 example.com',
     platform: 'macos',
-    description: '追踪到目标域名的网络路由路径，定位延迟节点',
-    expectedResult: '应显示到目标服务器的完整路由路径',
+    description: '使用已安装的 traceroute 查看路径；中间节点延迟不能单独定位故障',
+    expectedResult: '记录各跳响应；中间跳超时或路径不完整不等于故障位置',
     nextIfFailed: '如果中间节点超时，可能是该节点禁止 ICMP，不一定表示故障',
   },
   {
@@ -104,10 +114,10 @@ export const COMMAND_LIBRARY: TroubleshootingCommand[] = [
     category: 'connect',
     role: 'user',
     title: '路由追踪（Windows）',
-    command: 'tracert example.com',
+    command: 'tracert -d -h 20 -w 1000 example.com',
     platform: 'windows',
     description: 'Windows 下追踪到目标域名的网络路由路径',
-    expectedResult: '应显示到目标服务器的完整路由路径',
+    expectedResult: '记录各跳响应；中间跳超时或路径不完整不等于故障位置',
   },
   {
     id: 'conn-telnet',

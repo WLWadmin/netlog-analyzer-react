@@ -76,7 +76,11 @@ const CrossSourceEvidenceGraph: React.FC<{
       aria-labelledby="trace-evidence-graph-heading"
       tabIndex={-1}
       onKeyDown={event => {
-        if (event.key === 'Escape') onEscape();
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          onEscape();
+        }
       }}
     >
       <h4 id="trace-evidence-graph-heading">Cross-source Evidence Graph</h4>

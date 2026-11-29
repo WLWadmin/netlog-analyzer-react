@@ -538,9 +538,7 @@ export class TraceWorkbenchClient {
       throw new Error('Comparison file transport is unavailable');
     }
     this.latestRequestIds.set('comparison', request.requestId);
-    const response = await this.transport.dispatchSourceFile(request, file);
-    this.accept(response);
-    return response;
+    return this.executeSourceFile(request, file);
   }
 
   async removeComparisonBaseline(): Promise<WorkbenchResponse> {
@@ -748,6 +746,7 @@ export class TraceWorkbenchClient {
   }
 
   private accept(response: WorkbenchResponse): boolean {
+    if (this.closed) { this.discard(); return false; }
     const session = this.snapshot.session;
     if (
       session
@@ -757,6 +756,8 @@ export class TraceWorkbenchClient {
       )
       && response.sessionId === session.sessionId
       && response.sessionRevision === session.sessionRevision + 1
+      && (this.sourceRequests.has(response.requestId)
+        || this.latestRequestIds.get(response.type === 'source-change-result' ? 'cross-source' : 'comparison') === response.requestId)
     ) {
       this.latestRequestIds.clear();
       this.updateSuccess(
@@ -1040,9 +1041,54 @@ export class TraceWorkbenchClient {
       throw new Error('Cross-source file transport is unavailable');
     }
     this.latestRequestIds.set('cross-source', request.requestId);
-    const response = await this.transport.dispatchSourceFile(request, file);
-    this.accept(response);
-    return response;
+    return this.executeSourceFile(request, file);
+  }
+
+  private readonly sourceRequests = new Map<string, Extract<WorkbenchRequest,
+    { type: 'add-source' | 'replace-source' | 'add-comparison-baseline' }>>();
+
+  canCommitSource(operation: { requestId: string; sourceToken: string; sessionId: string; sessionRevision: number }): boolean {
+    const request = this.sourceRequests.get(operation.requestId);
+    const session = this.snapshot.session;
+    return !this.closed && !!request && !!session
+      && request.sourceToken === operation.sourceToken
+      && request.sessionId === operation.sessionId && request.sessionRevision === operation.sessionRevision
+      && session.sessionId === operation.sessionId && session.sessionRevision === operation.sessionRevision;
+  }
+
+  async cancelSourceOperation(requestId: string): Promise<void> {
+    const request = this.sourceRequests.get(requestId);
+    if (!request) return;
+    await this.transport.dispatch({
+      type: 'cancel-query', schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      requestId: this.nextRequestId('cancel-source'), sessionId: request.sessionId,
+      sessionRevision: request.sessionRevision, targetRequestId: requestId,
+    });
+  }
+
+  private async executeSourceFile(
+    request: Extract<WorkbenchRequest, { type: 'add-source' | 'replace-source' | 'add-comparison-baseline' }>,
+    file: File,
+  ): Promise<WorkbenchResponse> {
+    this.sourceRequests.set(request.requestId, request);
+    try {
+      const response = await this.transport.dispatchSourceFile!(request, file);
+      if (response.requestId !== request.requestId || !('sessionId' in response)
+        || response.sessionId !== request.sessionId
+        || response.sessionRevision !== request.sessionRevision + (
+          response.type === 'source-change-result' || response.type === 'comparison-baseline-result' ? 1 : 0
+        )) throw new Error('Source operation response identity is invalid');
+      if (response.type !== 'structured-error'
+        && (request.type === 'add-comparison-baseline'
+          ? response.type !== 'comparison-baseline-result' || response.operation !== 'added'
+          : response.type !== 'source-change-result' || response.operation !== (
+            request.type === 'replace-source' ? 'replaced' : 'added'
+          ))) throw new Error('Source operation result does not match its request');
+      this.accept(response);
+      return response;
+    } finally {
+      this.sourceRequests.delete(request.requestId);
+    }
   }
 
   private executeCrossSourceQuery(

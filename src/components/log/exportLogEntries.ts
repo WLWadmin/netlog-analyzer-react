@@ -8,6 +8,7 @@ export function buildLogEntriesJson(entries: LogEntry[], generatedAt = new Date(
     entries: entries.map(e => ({
       // parser ID 是本地关联键；筛选、排序和分页不能重新编号。
       id: e.id,
+      // 原行号仅用于内部证据定位；旧 JSON 字段集合保持不变。
       timestamp: e.timestamp,
       timestampMs: e.timestampMs,
       worker: e.worker,

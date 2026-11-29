@@ -17,31 +17,60 @@ const HarWaterfallCell: React.FC<HarWaterfallCellProps> = ({ entry, range, marke
   const segments = getHarWaterfallSegments(entry, range);
 
   if (!position.available) {
-    return <span style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>-</span>;
+    return (
+      <span
+        role="img"
+        aria-label="当前范围无法绘制请求瀑布图：请求时间范围不可用、跨度为零，或请求不在所选区间内"
+        style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', fontSize: 12 }}
+      >
+        不可绘制
+      </span>
+    );
   }
 
   const minWidth = entry.time <= 0 ? 2 : entry.time < 1 ? 3 : 4;
+  const segmentSummary = segments.length > 0
+    ? segments.map(segment => `${segment.label} ${formatHarTime(segment.durationMs)}`).join('；')
+    : '未记录可定位阶段';
+  const markerSummary = markers.length > 0
+    ? `；页面标记：${markers.map(marker => marker.label).join('、')}`
+    : '';
+  const accessibleSummary = [
+    '请求瀑布图',
+    `开始：${entry.startedDateTime || '未记录'}`,
+    `相对起点：${formatHarTime(position.startOffsetMs)}`,
+    `阶段：${segmentSummary}`,
+    `总耗时：${formatHarTime(position.durationMs)}`,
+    `主要问题：${issue.label}${markerSummary}`,
+  ].join('；');
   const tooltip = (
     <div style={{ fontFamily: 'var(--font-mono)', fontSize: 12, lineHeight: 1.6 }}>
       <div>Started: {entry.startedDateTime || '-'}</div>
       <div>Offset: {formatHarTime(position.startOffsetMs)}</div>
-      {segments.map(segment => (
-        <div key={segment.key}>{segment.label}: {formatHarTime(segment.durationMs)}</div>
-      ))}
+      {segments.length > 0
+        ? segments.map(segment => (
+            <div key={segment.key}>{segment.label}: {formatHarTime(segment.durationMs)}</div>
+          ))
+        : <div>Phases: 未记录可定位阶段</div>}
       <div>Total: {formatHarTime(position.durationMs)}</div>
       <div>主问题: {issue.label}</div>
+      {markers.length > 0 && <div>页面标记: {markers.map(marker => marker.label).join('、')}</div>}
     </div>
   );
 
   return (
     <Tooltip title={tooltip} placement="topLeft">
       <div
+        role="img"
+        aria-label={accessibleSummary}
         style={{
           position: 'relative',
           width: '100%',
           height: 18,
           borderRadius: 4,
-          background: 'linear-gradient(90deg, rgba(148,163,184,0.12), rgba(148,163,184,0.04))',
+          background: 'var(--bg-base)',
+          border: '1px solid var(--border-color)',
+          boxSizing: 'border-box',
           overflow: 'hidden',
         }}
       >
@@ -49,6 +78,7 @@ const HarWaterfallCell: React.FC<HarWaterfallCellProps> = ({ entry, range, marke
           <span
             key={marker.key}
             title={marker.label}
+            aria-hidden="true"
             style={{
               position: 'absolute',
               left: `${marker.leftPercent}%`,
@@ -70,11 +100,11 @@ const HarWaterfallCell: React.FC<HarWaterfallCellProps> = ({ entry, range, marke
             minWidth,
             maxWidth: `${100 - position.leftPercent}%`,
             height: 10,
-            borderRadius: 999,
+            borderRadius: 3,
             overflow: 'hidden',
-            border: `1px solid ${entry.isSlow ? 'rgba(251, 146, 60, 0.9)' : 'rgba(91, 163, 245, 0.75)'}`,
+            border: `1px solid ${entry.isSlow ? 'var(--color-warning)' : 'var(--color-info)'}`,
             boxSizing: 'border-box',
-            background: 'rgba(148, 163, 184, 0.18)',
+            background: 'var(--bg-surface)',
           }}
         >
           {segments.map(segment => {
@@ -88,9 +118,9 @@ const HarWaterfallCell: React.FC<HarWaterfallCellProps> = ({ entry, range, marke
                   top: 0,
                   height: '100%',
                   width,
-                  background: segment.striped
-                    ? `repeating-linear-gradient(45deg, ${segment.color}, ${segment.color} 2px, transparent 2px, transparent 4px)`
-                    : segment.color,
+                  background: segment.color,
+                  border: segment.striped ? '1px dashed var(--text-muted)' : undefined,
+                  boxSizing: 'border-box',
                 }}
               />
             );

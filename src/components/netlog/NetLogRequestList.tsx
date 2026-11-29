@@ -1,18 +1,22 @@
-import { useState, useMemo, useRef, useEffect } from 'react';
-import { Card, Table, Tag, Input, Tooltip as AntTooltip, Modal, Descriptions, Select, Button } from 'antd';
+import { useState, useMemo, useRef, useEffect, useLayoutEffect } from 'react';
+import { Alert, Card, Table, Tag, Input, Tooltip as AntTooltip, Descriptions, Select, Button } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { SearchOutlined, ClockCircleOutlined, SwapOutlined, FilterOutlined, CloseOutlined } from '@ant-design/icons';
-import { AnalysisResult, URLRequest, formatDuration, truncateUrl } from '../../parsers/netlog/parser';
+import { AnalysisResult, PhaseInfo, URLRequest, formatDuration, truncateUrl } from '../../parsers/netlog/parser';
 import { SLOW_REQUEST_MS, NETLOG_WATERFALL_INITIAL_COUNT, NETLOG_WATERFALL_LOAD_STEP } from '../../constants/analysisThresholds';
 import { useKeyboardNavigation } from '../../hooks/useKeyboardNavigation';
 import { useLoadMore } from '../../hooks/useLoadMore';
 import { StatusTag } from '../../components/shared/StatusTag';
 import { CHART_COLORS } from '../../constants/chartColors';
 import { useNavigation } from '../../contexts/NavigationContext';
+import { useFileViewState, useFileViewPosition } from '../../contexts/useFileViewState';
+import { getFileIdentity, sameFileIdentity } from '../../contexts/fileIdentity';
 import { formatNetlogWallTime } from '../../utils/netlogTime';
 import { describeRequestOutcome } from '../../parsers/netlog/requestOutcome';
 import { getNetErrorDescription } from '../../parsers/netlog/constants';
 import { classifyNetError } from '../../parsers/netlog/errorClassifier';
+import { resolveNetlogRequestTarget } from './netlogRequestNavigation';
+import ResponsiveRequestDetail from '../shared/ResponsiveRequestDetail';
 
 interface NetLogRequestListProps {
   result: AnalysisResult;
@@ -33,25 +37,77 @@ function buildRequestVisualKey(req: URLRequest, index?: number) {
   return `${req.id}-${req.startTime}-${req.endTime || req.startTime + (req.duration || 0)}-${index ?? 0}`;
 }
 
+function hasRecordedDuration(req: URLRequest): req is URLRequest & { duration: number } {
+  return typeof req.duration === 'number'
+    && Number.isFinite(req.duration)
+    && req.duration >= 0;
+}
+
+function getRecordedPhases(req: URLRequest) {
+  const phases: [string, PhaseInfo | undefined][] = Object.entries(req.timeline);
+  return phases.filter((entry): entry is [string, PhaseInfo] => {
+    const [, phase] = entry;
+    return !!phase && Number.isFinite(phase.start) && Number.isFinite(phase.end) && phase.end >= phase.start;
+  });
+}
+
+function getRecordedRequestEnd(req: URLRequest) {
+  if (!hasRecordedDuration(req) || !Number.isFinite(req.startTime)) return undefined;
+  const end = req.startTime + req.duration;
+  return Number.isFinite(end) ? end : undefined;
+}
+
 const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
-  const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
-  const [searchKeyword, setSearchKeyword] = useState('');
+  const [selectedRequestId, setSelectedRequestId] = useState<number | null>(null);
+  const [searchKeyword, setSearchKeyword] = useFileViewState(result, 'netlog-requests', 'keyword', '');
   const [hoveredReq, setHoveredReq] = useState<number | null>(null);
   const [detailReq, setDetailReq] = useState<URLRequest | null>(null);
   const waterfallRef = useRef<HTMLDivElement>(null);
+  const viewRef = useRef<HTMLDivElement>(null);
+  const detailTriggerRef = useRef<HTMLElement | null>(null);
+  const waterfallRowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
 
   // 多维筛选状态
-  const [statusFilter, setStatusFilter] = useState<string>('all');
-  const [hostFilter, setHostFilter] = useState<string>('all');
-  const [errorCodeFilter, setErrorCodeFilter] = useState<string>('all');
-  const [protocolFilter, setProtocolFilter] = useState<string>('all');
-  const [slowOnly, setSlowOnly] = useState(false);
+  const [statusFilter, setStatusFilter] = useFileViewState(result, 'netlog-requests', 'status', 'all');
+  const [hostFilter, setHostFilter] = useFileViewState(result, 'netlog-requests', 'host', 'all');
+  const [errorCodeFilter, setErrorCodeFilter] = useFileViewState(result, 'netlog-requests', 'error', 'all');
+  const [protocolFilter, setProtocolFilter] = useFileViewState(result, 'netlog-requests', 'protocol', 'all');
+  const [slowOnly, setSlowOnly] = useFileViewState(result, 'netlog-requests', 'slow', false);
+  const [durationSort, setDurationSort] = useFileViewState<'ascend' | 'descend' | null>(result, 'netlog-requests', 'sort', null);
   const [highlightIds, setHighlightIds] = useState<Set<number>>(new Set());
+  const [navigationError, setNavigationError] = useState<number | null>(null);
   const { intent, consumeIntent, navigateTo } = useNavigation();
+  useFileViewPosition(result, 'netlog-requests', viewRef);
+
+  useLayoutEffect(() => {
+    setSelectedRequestId(null);
+    setDetailReq(null);
+    detailTriggerRef.current = null;
+    waterfallRowRefs.current.clear();
+    setHighlightIds(new Set());
+    setNavigationError(null);
+  }, [result]);
+
+  useEffect(() => {
+    if (!detailReq) return;
+    detailTriggerRef.current = waterfallRowRefs.current.get(detailReq.id) ?? waterfallRef.current;
+  }, [detailReq]);
 
   // 消费导航意图，自动应用搜索/筛选 + 高亮
   useEffect(() => {
-    if (!intent || intent.tab !== 'requests') return;
+    if (!intent || intent.tab !== 'requests' || (intent.fileType && intent.fileType !== 'netlog')) return;
+    if (intent.targetFile && !sameFileIdentity(intent.targetFile, getFileIdentity(result))) return;
+    if (intent.restoring) {
+      // Explicit request→events return targets also reopen the original detail,
+      // without overwriting the restored source filters or sort.
+      const target = resolveNetlogRequestTarget(result.urlRequests, intent);
+      if (target.status === 'found') {
+        setSelectedRequestId(target.requestId);
+        setDetailReq(target.request);
+      } else if (target.status === 'missing') setNavigationError(target.requestId);
+      consumeIntent(intent.id);
+      return;
+    }
     const filters = intent.filters;
     const highlight = intent.highlight;
 
@@ -61,9 +117,24 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
     setErrorCodeFilter('all');
     setProtocolFilter('all');
     setSlowOnly(false);
-    setSelectedIndex(null);
+    setSelectedRequestId(null);
     setDetailReq(null);
     setHighlightIds(new Set());
+    setNavigationError(null);
+
+    const target = resolveNetlogRequestTarget(result.urlRequests, intent);
+    if (target.status === 'found') {
+      setSelectedRequestId(target.requestId);
+      setDetailReq(target.request);
+      setHighlightIds(new Set([target.requestId]));
+      consumeIntent(intent.id);
+      return;
+    }
+    if (target.status === 'missing') {
+      setNavigationError(target.requestId);
+      consumeIntent(intent.id);
+      return;
+    }
 
     if (filters?.keyword) setSearchKeyword(filters.keyword);
     if (filters?.host) setHostFilter(filters.host);
@@ -81,8 +152,8 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
       setHighlightIds(new Set(highlight.requestIds));
     }
 
-    consumeIntent();
-  }, [intent, consumeIntent]);
+    consumeIntent(intent.id);
+  }, [intent, consumeIntent, result, setSearchKeyword, setStatusFilter, setHostFilter, setErrorCodeFilter, setProtocolFilter, setSlowOnly]);
 
   // 按开始时间排序的请求列表（预计算 host 避免重复 new URL()）
   const sortedRequests = useMemo(() => {
@@ -178,6 +249,42 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
     return list;
   }, [sortedRequests, searchKeyword, statusFilter, hostFilter, errorCodeFilter, protocolFilter, slowOnly]);
 
+  useLayoutEffect(() => {
+    const requestIds = new Set(filteredRequests.map(request => request.id));
+    if (selectedRequestId !== null && !requestIds.has(selectedRequestId)) {
+      setSelectedRequestId(null);
+    }
+    if (detailReq && !requestIds.has(detailReq.id)) {
+      setDetailReq(null);
+    }
+  }, [detailReq, filteredRequests, selectedRequestId]);
+
+  const waterfall = useMemo(() => {
+    const timed: URLRequest[] = [];
+    const untimed: URLRequest[] = [];
+    let min = Infinity;
+    let max = -Infinity;
+
+    for (const request of filteredRequests) {
+      const end = getRecordedRequestEnd(request);
+      const phases = getRecordedPhases(request);
+      if (end === undefined && phases.length === 0) {
+        untimed.push(request);
+        continue;
+      }
+      timed.push(request);
+      if (end !== undefined) {
+        min = Math.min(min, request.startTime);
+        max = Math.max(max, end);
+      }
+      for (const [, phase] of phases) {
+        min = Math.min(min, phase.start);
+        max = Math.max(max, phase.end);
+      }
+    }
+    return { requests: timed.concat(untimed), min, span: timed.length ? max - min : 0 };
+  }, [filteredRequests]);
+
   // 瀑布流分页加载（筛选条件变化时自动重置）
   const {
     visibleItems: visibleWaterfallRequests,
@@ -185,33 +292,28 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
     loadMore: loadMoreWaterfall,
     remainingCount: waterfallRemaining,
   } = useLoadMore<URLRequest>({
-    items: filteredRequests,
+    items: waterfall.requests,
     initialCount: NETLOG_WATERFALL_INITIAL_COUNT,
     step: NETLOG_WATERFALL_LOAD_STEP,
     resetDeps: [searchKeyword, statusFilter, hostFilter, errorCodeFilter, protocolFilter, slowOnly],
   });
+  const visibleSelectedRequestId = selectedRequestId !== null
+    && visibleWaterfallRequests.some(request => request.id === selectedRequestId)
+    ? selectedRequestId
+    : null;
 
   // 键盘导航
   useKeyboardNavigation<URLRequest>({
-    items: filteredRequests,
-    onSelect: (_item, index) => setSelectedIndex(index),
-    onOpen: (_item, index) => { setSelectedIndex(index); setDetailReq(filteredRequests[index]); },
+    items: waterfall.requests,
+    onSelect: item => setSelectedRequestId(item.id),
+    onOpen: item => {
+      detailTriggerRef.current = waterfallRowRefs.current.get(item.id) ?? waterfallRef.current;
+      setSelectedRequestId(item.id);
+      setDetailReq(item);
+    },
     onClose: () => setDetailReq(null),
     enabled: !detailReq,
   });
-
-  // 瀑布图时间范围
-  const timeRange = useMemo(() => {
-    if (filteredRequests.length === 0) return { min: 0, max: 1 };
-    let min = Infinity;
-    let max = 0;
-    for (const req of filteredRequests) {
-      if (req.startTime < min) min = req.startTime;
-      const end = req.endTime || req.startTime + (req.duration || 0);
-      if (end > max) max = end;
-    }
-    return { min, max: Math.max(max, min + 1) };
-  }, [filteredRequests]);
 
   const hasActiveFilters = !!searchKeyword.trim()
     || statusFilter !== 'all'
@@ -236,7 +338,7 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
     setErrorCodeFilter('all');
     setProtocolFilter('all');
     setSlowOnly(false);
-    setSelectedIndex(null);
+    setSelectedRequestId(null);
     setDetailReq(null);
     setHighlightIds(new Set());
   };
@@ -293,6 +395,7 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
       width: 100,
       align: 'right',
       sorter: (a, b) => (a.duration || 0) - (b.duration || 0),
+      sortOrder: durationSort,
       render: (d: number, r: URLRequest) => {
         const isSlow = (d || 0) > SLOW_REQUEST_MS;
         return (
@@ -335,23 +438,13 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
     },
   ];
 
-  const totalDuration = timeRange.max - timeRange.min;
-
-  // 格式化时间轴刻度
-  const formatTimeAxis = (ms: number) => {
-    if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
-    return `${ms.toFixed(0)}ms`;
-  };
-
-  // 生成时间轴刻度
-  const timeTicks = useMemo(() => {
-    const ticks: number[] = [];
-    const count = 6;
-    for (let i = 0; i <= count; i++) {
-      ticks.push(timeRange.min + (totalDuration * i) / count);
-    }
-    return ticks;
-  }, [timeRange, totalDuration]);
+  const plotSpan = waterfall.span || 1;
+  const tickStep = waterfall.span / 6;
+  const tickDecimals = tickStep > 0 && tickStep < 1 ? Math.min(20, Math.ceil(-Math.log10(tickStep))) : 0;
+  const timeTicks = tickStep > 0 ? Array.from({ length: 7 }, (_, i) => i * tickStep) : [];
+  const formatTimeAxis = (ms: number) => ms >= 1000
+    ? `${(ms / 1000).toFixed(tickStep >= 100 ? 1 : 3)}s`
+    : `${ms.toFixed(tickDecimals)}ms`;
 
   if (sortedRequests.length === 0) {
     return (
@@ -364,16 +457,22 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
   }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+    <div ref={viewRef} className={`request-detail-layout ${detailReq ? 'request-detail-layout--open' : ''}`}>
+      <div className="request-detail-layout__master" style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
       {/* 瀑布流图表区域 */}
       <Card
         className="netlog-request-waterfall-card"
-        title="请求耗时瀑布流（按时间顺序）"
+        title="请求耗时瀑布流"
         style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-color)' }}
       >
+        <p style={{ color: 'var(--text-muted)', fontSize: 12, margin: '0 0 12px' }}>
+          可绘制的请求按开始时间显示，其余列在后面。彩条标记已知阶段，阶段可能重叠。
+        </p>
         <div
           className="netlog-request-waterfall"
           ref={waterfallRef}
+          tabIndex={-1}
+          aria-label="NetLog 请求瀑布列表"
           style={{
             width: '100%',
             height: Math.min(filteredRequests.length * 24 + 80, 600),
@@ -382,8 +481,8 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
           }}
         >
           {/* 表头：时间轴 */}
-          <div className="netlog-request-waterfall-axis" style={{ display: 'flex', position: 'sticky', top: 0, zIndex: 10, background: 'var(--bg-elevated)', borderBottom: '1px solid var(--border-color)', paddingBottom: 4 }}>
-            <div className="netlog-request-waterfall-axis-label" style={{ width: 280, flexShrink: 0, paddingLeft: 8, fontWeight: 600, color: 'var(--text-secondary)' }}>URL</div>
+          <div className="netlog-request-waterfall-axis" style={{ display: 'flex', position: 'sticky', top: 0, zIndex: 10, background: 'var(--bg-elevated)', borderBottom: '1px solid var(--border-color)', paddingBottom: 4, paddingLeft: 3, paddingRight: 70 }}>
+            <div className="netlog-request-waterfall-axis-label" style={{ width: 260, flexShrink: 0, paddingLeft: 8, fontWeight: 600, color: 'var(--text-secondary)' }}>URL</div>
             <div style={{ flex: 1, position: 'relative', height: 24 }}>
               {timeTicks.map((t, i) => (
                 <div
@@ -391,7 +490,7 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
                   key={`tick-${i}-${t.toFixed(2)}`}
                   style={{
                     position: 'absolute',
-                    left: `${((t - timeRange.min) / totalDuration) * 100}%`,
+                    left: `${(i / 6) * 100}%`,
                     top: 0,
                     transform: 'translateX(-50%)',
                     color: 'var(--text-muted)',
@@ -399,7 +498,7 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
                     whiteSpace: 'nowrap',
                   }}
                 >
-                  {formatTimeAxis(t - timeRange.min)}
+                  {formatTimeAxis(t)}
                 </div>
               ))}
             </div>
@@ -407,16 +506,22 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
 
           {/* 请求行 */}
           {visibleWaterfallRequests.map((req, idx) => {
-            const left = ((req.startTime - timeRange.min) / totalDuration) * 100;
-            const width = ((req.duration || 0) / totalDuration) * 100;
+            const requestEnd = getRecordedRequestEnd(req);
+            const phases = getRecordedPhases(req);
+            const left = requestEnd !== undefined
+              ? ((req.startTime - waterfall.min) / plotSpan) * 100
+              : 0;
+            const width = requestEnd !== undefined
+              ? ((requestEnd - req.startTime) / plotSpan) * 100
+              : 0;
             const isError = req.error || req.status === 'error';
-            const isSlow = (req.duration || 0) > SLOW_REQUEST_MS;
+            const isSlow = requestEnd !== undefined && (req.duration ?? 0) > SLOW_REQUEST_MS;
             const isHighlighted = highlightIds.has(req.id);
             const rowBg = isHighlighted
               ? 'rgba(245, 158, 11, 0.2)'
               : hoveredReq === idx
                 ? 'rgba(74, 158, 255, 0.06)'
-                : selectedIndex === idx
+                : selectedRequestId === req.id
                   ? 'rgba(74, 158, 255, 0.1)'
                   : 'transparent';
 
@@ -424,6 +529,13 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
               <div
                 className="netlog-request-waterfall-row"
                 key={buildRequestVisualKey(req, idx)}
+                ref={element => {
+                  if (element) waterfallRowRefs.current.set(req.id, element);
+                  else waterfallRowRefs.current.delete(req.id);
+                }}
+                role="button"
+                tabIndex={visibleSelectedRequestId === req.id || (visibleSelectedRequestId === null && idx === 0) ? 0 : -1}
+                aria-label={`打开请求 #${req.id} 详情`}
                 style={{
                   display: 'flex',
                   alignItems: 'center',
@@ -433,7 +545,20 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
                   transition: 'background 0.15s',
                   borderLeft: isHighlighted ? '3px solid #f59e0b' : '3px solid transparent',
                 }}
-                onClick={() => { setSelectedIndex(idx); setDetailReq(req); }}
+                onClick={event => {
+                  detailTriggerRef.current = event.currentTarget;
+                  setSelectedRequestId(req.id);
+                  setDetailReq(req);
+                }}
+                onKeyDown={event => {
+                  if (event.key !== 'Enter' && event.key !== ' ') return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  detailTriggerRef.current = event.currentTarget;
+                  setSelectedRequestId(req.id);
+                  setDetailReq(req);
+                }}
+                onFocus={() => setSelectedRequestId(req.id)}
                 onMouseEnter={() => setHoveredReq(idx)}
                 onMouseLeave={() => setHoveredReq(null)}
               >
@@ -455,29 +580,35 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
 
                 {/* 时间轴条形 */}
                 <div style={{ flex: 1, position: 'relative', height: 16 }}>
-                  {/* 总耗时背景条 */}
-                  <div
-                    style={{
-                      position: 'absolute',
-                      left: `${left}%`,
-                      width: `${Math.max(0.3, width)}%`,
-                      height: '100%',
-                      background: isError ? 'rgba(248, 113, 113, 0.15)' : isSlow ? 'rgba(251, 146, 60, 0.15)' : 'rgba(74, 158, 255, 0.12)',
-                      borderRadius: 2,
-                      border: `1px solid ${isError ? 'rgba(248, 113, 113, 0.4)' : isSlow ? 'rgba(251, 146, 60, 0.4)' : 'rgba(74, 158, 255, 0.3)'}`,
-                    }}
-                  />
+                  {/* 总生命周期背景条 */}
+                  {requestEnd !== undefined ? (
+                    <div
+                      style={{
+                        position: 'absolute',
+                        left: `${left}%`,
+                        width: `${Math.max(0.3, width)}%`,
+                        height: '100%',
+                        background: isError ? 'rgba(248, 113, 113, 0.15)' : isSlow ? 'rgba(251, 146, 60, 0.15)' : 'rgba(74, 158, 255, 0.12)',
+                        borderRadius: 2,
+                        border: `1px solid ${isError ? 'rgba(248, 113, 113, 0.4)' : isSlow ? 'rgba(251, 146, 60, 0.4)' : 'rgba(74, 158, 255, 0.3)'}`,
+                      }}
+                    />
+                  ) : phases.length === 0 && (
+                    <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>
+                      无可绘制时间
+                    </span>
+                  )}
                   {/* 各阶段分解 */}
-                  {Object.entries(req.timeline).map(([phase, info]: [string, any], phaseIndex) => {
-                    if (!info) return null;
-                    const pLeft = ((info.start - timeRange.min) / totalDuration) * 100;
-                    const pWidth = ((info.end - info.start) / totalDuration) * 100;
+                  {phases.map(([phase, info]) => {
+                    const pLeft = ((info.start - waterfall.min) / plotSpan) * 100;
+                    const pWidth = ((info.end - info.start) / plotSpan) * 100;
                     return (
                       <AntTooltip
-                        key={`${req.id}-${phase}-${phaseIndex}-${info.start}-${info.end}`}
+                        key={phase}
                         title={`${PHASE_NAMES[phase]}: ${formatDuration(info.duration)}`}
                       >
                         <div
+                          className="netlog-request-waterfall-phase"
                           style={{
                             position: 'absolute',
                             left: `${pLeft}%`,
@@ -506,7 +637,7 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
                     fontWeight: isError || isSlow ? 600 : 400,
                   }}
                 >
-                  {formatDuration(req.duration || 0)}
+                  {requestEnd !== undefined && hasRecordedDuration(req) ? formatDuration(req.duration) : '总耗时未知'}
                 </div>
               </div>
             );
@@ -544,6 +675,17 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
       </Card>
 
       {/* 请求列表 */}
+      {navigationError !== null ? (
+        <Alert
+          type="warning"
+          showIcon
+          message={`无法定位请求 #${navigationError}`}
+          description="该请求不属于当前文件或已随会话切换失效。当前列表未自动选择其他请求。"
+          closable
+          onClose={() => setNavigationError(null)}
+          style={{ marginBottom: 12 }}
+        />
+      ) : null}
       <Card
         className="netlog-request-table-card"
         title={
@@ -551,10 +693,11 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
             <span>请求列表（共 {filteredRequests.length} 条{hasActiveFilters ? ` / 总计 ${sortedRequests.length} 条` : ''}，按开始时间排序）</span>
             <Input
               allowClear
+              aria-label="搜索 NetLog 请求"
               placeholder="搜索 URL、方法、状态码、错误..."
               prefix={<SearchOutlined style={{ color: 'var(--text-muted)' }} />}
               value={searchKeyword}
-              onChange={e => { setSearchKeyword(e.target.value); setSelectedIndex(null); }}
+              onChange={e => { setSearchKeyword(e.target.value); setSelectedRequestId(null); }}
               style={{ width: 280 }}
               size="small"
             />
@@ -637,18 +780,20 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
           virtual
           scroll={{ x: 900, y: 600 }}
           pagination={false}
-          rowClassName={(_record: URLRequest, index: number) =>
-            selectedIndex === index ? 'har-request-row-selected' : ''
+          onChange={(_, __, sorter) => setDurationSort(Array.isArray(sorter) ? null : sorter.order ?? null)}
+          rowClassName={(record: URLRequest) =>
+            selectedRequestId === record.id ? 'har-request-row-selected' : ''
           }
-          onRow={(_record: URLRequest, index?: number) => ({
-            onClick: () => setSelectedIndex(index ?? null),
+          onRow={(record: URLRequest) => ({
+            onClick: () => setSelectedRequestId(record.id),
             style: { cursor: 'pointer' },
           })}
         />
       </Card>
 
-      {/* 点击瀑布流条形弹出的详情弹窗 */}
-      <Modal
+      </div>
+
+      <ResponsiveRequestDetail
         title={
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <ClockCircleOutlined style={{ color: 'var(--accent-blue)' }} />
@@ -656,10 +801,10 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
           </div>
         }
         open={!!detailReq}
-        onCancel={() => setDetailReq(null)}
-        footer={null}
-        width={560}
-        styles={{ body: { background: 'var(--bg-elevated)' }, header: { background: 'var(--bg-elevated)', borderBottom: '1px solid var(--border-color)' } }}
+        ariaLabel="请求耗时详情"
+        triggerRef={detailTriggerRef}
+        fallbackFocusRef={waterfallRef}
+        onClose={() => setDetailReq(null)}
       >
         {detailReq && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -685,10 +830,10 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
                 </Descriptions.Item>
               )}
               <Descriptions.Item label="方法">{detailReq.method || 'GET'}</Descriptions.Item>
-              <Descriptions.Item label="状态码">{detailReq.statusCode || '-'}</Descriptions.Item>
-              <Descriptions.Item label="总耗时">
-                <span style={{ color: (detailReq.duration || 0) > SLOW_REQUEST_MS ? '#fb923c' : 'inherit', fontWeight: 600 }}>
-                  {formatDuration(detailReq.duration || 0)}
+              <Descriptions.Item label="状态码">{detailReq.statusCode ?? '未记录'}</Descriptions.Item>
+              <Descriptions.Item label="请求总生命周期">
+                <span style={{ color: (detailReq.duration ?? 0) > SLOW_REQUEST_MS ? 'var(--color-warning)' : 'inherit', fontWeight: 600 }}>
+                  {detailReq.duration === undefined ? '未记录' : formatDuration(detailReq.duration)}
                 </span>
               </Descriptions.Item>
               <Descriptions.Item label="开始时间">
@@ -699,13 +844,28 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
             </Descriptions>
             <Button onClick={() => {
               setDetailReq(null);
-              navigateTo({ tab: 'expert', fileType: 'netlog', filters: { sourceId: String(detailReq.id) },
-                source: '请求最终结果', reason: '复核请求生命周期、错误与关联 source；共享连接仅为候选证据' });
+              navigateTo({
+                tab: 'expert',
+                fileType: 'netlog',
+                filters: { sourceId: String(detailReq.id) },
+                source: '请求最终结果',
+                reason: '复核请求生命周期、错误与关联 source；共享连接仅为候选证据',
+                returnTo: {
+                  label: `返回请求 #${detailReq.id}`,
+                  tab: 'requests',
+                  fileType: 'netlog',
+                  filters: { requestId: detailReq.id },
+                  highlight: { requestIds: [detailReq.id] },
+                },
+              });
             }}>追溯 source#{detailReq.id} 的完整事件</Button>
 
-            {/* 各阶段耗时分解 */}
+            {/* 内部操作与已知窗口 */}
             <div>
-              <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 10 }}>各阶段耗时分解</div>
+              <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>内部操作与已知窗口</div>
+              <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 10 }}>
+                DNS、连接、TLS、发送来自同 source.id 与同事件类型的严格 BEGIN/END 配对；等待和接收只在相邻边界都存在时展示。阶段可能重叠，不可求和。
+              </div>
               {Object.entries(detailReq.timeline).filter(([, info]) => info).length === 0 ? (
                 <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>无阶段数据</span>
               ) : (
@@ -713,8 +873,9 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
                   {Object.entries(detailReq.timeline)
                     .filter(([, info]) => info)
                     .map(([phase, info]: [string, any], phaseIndex) => {
-                      const total = detailReq.duration || 1;
-                      const pct = (info.duration / total) * 100;
+                      const pct = detailReq.duration && detailReq.duration > 0
+                        ? (info.duration / detailReq.duration) * 100
+                        : null;
                       return (
                         <div key={`${detailReq.id}-${phase}-${phaseIndex}-${info.start}-${info.end}`} style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                           <span style={{ fontSize: 12, color: 'var(--text-muted)', width: 48, textAlign: 'right', whiteSpace: 'nowrap' }}>
@@ -723,7 +884,7 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
                           <div style={{ flex: 1, height: 10, background: 'var(--bg-base)', borderRadius: 5, overflow: 'hidden' }}>
                             <div
                               style={{
-                                width: `${Math.min(100, pct)}%`,
+                                width: pct === null ? 0 : `${Math.min(100, pct)}%`,
                                 height: '100%',
                                 background: PHASE_COLORS[phase],
                                 borderRadius: 5,
@@ -734,7 +895,7 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
                             {formatDuration(info.duration)}
                           </span>
                           <span style={{ fontSize: 11, color: 'var(--text-muted)', width: 50, textAlign: 'right' }}>
-                            {pct.toFixed(1)}%
+                            {pct === null ? '未知' : `${pct.toFixed(1)}%`}
                           </span>
                         </div>
                       );
@@ -754,7 +915,7 @@ const NetLogRequestList: React.FC<NetLogRequestListProps> = ({ result }) => {
             )}
           </div>
         )}
-      </Modal>
+      </ResponsiveRequestDetail>
     </div>
   );
 };

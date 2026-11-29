@@ -36,7 +36,7 @@ export function useTraceTargetNavigation(tab: TraceTab) {
       const label = type === 'evidence' ? '证据' : '事实';
       setNavigationError(`未找到目标${label}：${id}`);
     }
-    consumeIntent();
+    consumeIntent(intent.id);
   }, [consumeIntent, intent, tab]);
 
   return { highlightedDomId, navigationError };

@@ -2,6 +2,10 @@ import { parseHar, type HarRequestEntry } from '../../harParser';
 import { getHarTimingPhase, normalizeHarTiming } from './harTimingNormalization';
 
 function entry(overrides: Partial<HarRequestEntry>): HarRequestEntry {
+  const timings = overrides.timings ?? { blocked: 0, dns: 0, connect: 0, ssl: 0, send: 0, wait: 0, receive: 0 };
+  const standardTimings = Object.fromEntries(Object.entries(timings).map(([key, value]) => (
+    [key, overrides.timingAvailability?.[key as keyof NonNullable<HarRequestEntry['timingAvailability']>] === false ? -1 : value]
+  )));
   return {
     id: 1,
     name: 'api',
@@ -38,7 +42,8 @@ function entry(overrides: Partial<HarRequestEntry>): HarRequestEntry {
       log: { entries: [{
         request: { method: 'GET', url: 'https://example.test/', headers: [] },
         response: { status: 200, headers: [], content: {} },
-        timings: { send: 0, wait: 0, receive: 0 },
+        time: overrides.time ?? 0,
+        timings: standardTimings,
       }] },
     }).entries[0].standard,
   };
@@ -90,6 +95,28 @@ describe('normalizeHarTiming', () => {
 
     expect(getHarTimingPhase(timing, 'ssl')?.durationMs).toBe(20);
     expect(timing.accountedMs).toBe(10);
+  });
+
+  it('keeps an unsplit connection duration without treating it as TCP when ssl is missing', () => {
+    const timing = normalizeHarTiming(entry({
+      time: 60,
+      timings: { blocked: 0, dns: 0, connect: 50, ssl: -1, send: 0, wait: 10, receive: 0 },
+      timingAvailability: { blocked: true, dns: true, connect: true, ssl: false, send: true, wait: true, receive: true },
+      standard: parseHar({
+        log: { entries: [{
+          request: { url: 'https://example.test/' }, response: { status: 200 },
+          time: 60, timings: { blocked: 0, dns: 0, connect: 50, send: 0, wait: 10, receive: 0 },
+        }] },
+      }).entries[0].standard,
+    }));
+
+    expect(timing.phases.find(phase => phase.key === 'tcp')).toMatchObject({
+      durationMs: 50,
+      positionAvailable: true,
+      attributionAvailable: false,
+    });
+    expect(getHarTimingPhase(timing, 'tcp')).toBeUndefined();
+    expect(timing.phases.find(phase => phase.key === 'send')?.startOffsetMs).toBe(50);
   });
 
   it('adds worker phases as overlapping offsets', () => {

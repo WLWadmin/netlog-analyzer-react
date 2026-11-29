@@ -1,14 +1,19 @@
-import React, { useEffect, useState } from 'react';
-import { Button, Empty, Spin } from 'antd';
+import React, { useRef } from 'react';
+import { Button, Spin } from 'antd';
 import type { DiagnosisSummary } from '../../diagnosis/shared/types';
 import DiagnosticCard from './DiagnosticCard';
 import CollectionQualityAlert from './CollectionQualityAlert';
 import ExportSummaryButton from './ExportSummaryButton';
+import EmptyState from './EmptyState';
+import { useFileViewState, useFileViewPosition } from '../../contexts/useFileViewState';
+import { useDiagnosisReadingOwner } from './DiagnosisReadingContext';
+import WorkbenchDetail from './WorkbenchDetail';
 
 interface DiagnosisPanelProps {
   summary?: DiagnosisSummary;
   loading?: boolean;
   showExport?: boolean;
+  showEvidenceNavigation?: boolean;
   initialCardCount?: number;
   cardLoadStep?: number;
 }
@@ -17,31 +22,55 @@ const DiagnosisPanel: React.FC<DiagnosisPanelProps> = ({
   summary,
   loading,
   showExport = true,
+  showEvidenceNavigation = true,
   initialCardCount,
   cardLoadStep,
 }) => {
-  const [visibleCardCount, setVisibleCardCount] = useState(initialCardCount ?? Number.POSITIVE_INFINITY);
-
-  useEffect(() => {
-    setVisibleCardCount(initialCardCount ?? Number.POSITIVE_INFINITY);
-  }, [summary, initialCardCount]);
+  const fallbackOwner = useRef({});
+  const owner = useDiagnosisReadingOwner(summary ?? fallbackOwner.current);
+  const [visibleCardCount, setVisibleCardCount] = useFileViewState(owner, 'diagnosis-cards', 'count', initialCardCount ?? 3);
+  const [query, setQuery] = useFileViewState(owner, 'diagnosis-cards', 'query', '');
+  const [selectedId, setSelectedId] = useFileViewState<string | undefined>(owner, 'diagnosis-cards', 'selected', undefined);
+  const readingRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLElement>(null);
+  useFileViewPosition(owner, 'diagnosis-cards', readingRef);
 
   if (loading) {
     return (
-      <div style={{ padding: 40, textAlign: 'center' }}>
-        <Spin size="large" />
-        <div style={{ marginTop: 12, color: 'var(--text-muted)' }}>正在分析诊断...</div>
+      <div
+        role="status"
+        aria-live="polite"
+        aria-busy="true"
+        style={{ padding: 40, textAlign: 'center' }}
+      >
+        <Spin size="large" aria-hidden="true" />
+        <div style={{ marginTop: 12, color: 'var(--text-muted)' }}>正在分析诊断…</div>
       </div>
     );
   }
 
-  if (!summary || summary.cards.length === 0) {
+  if (!summary) {
     return (
-      <Empty
-        description="未检测到明显问题"
-        image={Empty.PRESENTED_IMAGE_SIMPLE}
-        style={{ marginTop: 40 }}
-      />
+      <div role="status" aria-live="polite">
+        <EmptyState
+          title="尚未生成诊断结果"
+          description="完成文件分析后，此处会显示当前证据范围内的诊断结论。"
+          style={{ marginTop: 40 }}
+        />
+      </div>
+    );
+  }
+
+  if (summary.cards.length === 0) {
+    return (
+      <div role="status" aria-live="polite">
+        <CollectionQualityAlert quality={summary.quality} />
+        <EmptyState
+          title="当前范围未检测到明显问题"
+          description="这不代表网络绝对正常；仍需结合文件覆盖、缺失证据和实际复现情况判断。"
+          style={{ marginTop: 40 }}
+        />
+      </div>
     );
   }
 
@@ -50,13 +79,17 @@ const DiagnosisPanel: React.FC<DiagnosisPanelProps> = ({
   const infoCount = summary.cards.filter(c => c.severity === 'info').length;
   const confidenceText = summary.combinedConfidence === 'high' ? '高' : summary.combinedConfidence === 'medium' ? '中' : '低';
   const confidenceColor = summary.combinedConfidence === 'high' ? '#10b981' : summary.combinedConfidence === 'medium' ? '#f59e0b' : 'var(--text-secondary)';
-  const nextVisibleCount = Math.min(visibleCardCount, summary.cards.length);
-  const visibleCards = summary.cards.slice(0, nextVisibleCount);
+  const matchingCards = query.trim() ? summary.cards.filter(card =>
+    [card.title, card.conclusion, card.scope.summary, ...card.evidence.map(evidence => `${evidence.label} ${evidence.value}`)]
+      .join(' ').toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())) : summary.cards;
+  const nextVisibleCount = Math.min(visibleCardCount, matchingCards.length);
+  const visibleCards = query.trim() ? matchingCards : matchingCards.slice(0, nextVisibleCount);
   const remainingCardCount = summary.cards.length - nextVisibleCount;
-  const shouldBatchCards = initialCardCount !== undefined && cardLoadStep !== undefined && remainingCardCount > 0;
+  const shouldBatchCards = !query.trim() && remainingCardCount > 0;
+  const selectedCard = summary.cards.find(card => card.id === selectedId);
 
   return (
-    <div style={{ padding: '16px 0' }}>
+    <div ref={readingRef} style={{ padding: '16px 0' }}>
       {/* 采集质量提示 */}
       <CollectionQualityAlert quality={summary.quality} />
 
@@ -146,22 +179,41 @@ const DiagnosisPanel: React.FC<DiagnosisPanelProps> = ({
       </div>
 
       {/* 诊断卡片列表 */}
+      <div className="diagnosis-reading-controls">
+        <strong>{query.trim() ? `搜索结果 ${matchingCards.length} 项` : '优先阅读前三项'}</strong>
+        <input aria-label="搜索全部诊断问题" value={query}
+          onChange={event => setQuery(event.target.value)} placeholder="搜索问题或证据" />
+        {query && <Button onClick={() => setQuery('')}>清除搜索</Button>}
+      </div>
       <div>
         {visibleCards.map((card, index) => (
-          <DiagnosticCard key={card.id} card={card} index={index} />
+          <div key={card.id}>
+          <DiagnosticCard
+            card={card}
+            index={index}
+            showEvidenceNavigation={showEvidenceNavigation}
+          />
+          {showEvidenceNavigation && <Button aria-label={`在右侧复核：${card.title}`}
+            ref={node => { if (node && card.id === selectedId) triggerRef.current = node; }}
+            onClick={event => { triggerRef.current = event.currentTarget; setSelectedId(card.id); }}>在右侧复核</Button>}
+          </div>
         ))}
+        {query.trim() && matchingCards.length === 0 && <p role="status">全部诊断问题中没有匹配项；此结果不代表原始文件无问题。</p>}
         {shouldBatchCards && (
           <div style={{ textAlign: 'center', padding: '8px 0 16px' }}>
             <Button
               type="link"
-              onClick={() => setVisibleCardCount(prev => Math.min(prev + cardLoadStep, summary.cards.length))}
+              onClick={() => setVisibleCardCount(prev => Math.min(prev + (cardLoadStep ?? summary.cards.length), summary.cards.length))}
               style={{ color: '#0ea5e9', fontSize: 13 }}
             >
-              加载更多诊断卡片（剩余 {remainingCardCount} 张）
+              {cardLoadStep ? '加载更多诊断卡片' : '展开全部问题'}（剩余 {remainingCardCount} 张）
             </Button>
           </div>
         )}
       </div>
+      <WorkbenchDetail open={!!selectedCard} onClose={() => setSelectedId(undefined)} triggerRef={triggerRef}>
+        {selectedCard && <DiagnosticCard card={selectedCard} showEvidenceNavigation={showEvidenceNavigation} />}
+      </WorkbenchDetail>
     </div>
   );
 };

@@ -1,5 +1,4 @@
 import UploadZone from '../netlog/UploadZone';
-import { SafetyCertificateOutlined } from '@ant-design/icons';
 import type { FileParserId } from '../../upload/fileFormatTypes';
 import type { IntakeState } from '../../upload/useAnalysisIntake';
 import AnalysisProgressPanel from './AnalysisProgressPanel';
@@ -7,8 +6,10 @@ import FormatRecommendation from './FormatRecommendation';
 import ParserModeSelect, { type ParserMode } from './ParserModeSelect';
 import './uploadEntry.css';
 import FileQualityPanel from '../shared/FileQualityPanel';
+import type { ReactNode } from 'react';
 
 interface UploadEntryProps {
+  taskPanel?: ReactNode;
   traceEnabled: boolean;
   state: IntakeState;
   parserMode: ParserMode;
@@ -30,6 +31,7 @@ const UploadEntry: React.FC<UploadEntryProps> = ({
   onReset,
   onCancel,
   onContinue,
+  taskPanel,
 }) => {
   const progress = state.status === 'ready'
     ? state.progress
@@ -38,39 +40,45 @@ const UploadEntry: React.FC<UploadEntryProps> = ({
       || state.status === 'parsing'
       ? state.progress
         : undefined;
+  const canSelectFile = state.status === 'idle' || state.status === 'completed';
 
   return (
-    <section className="upload-entry" aria-labelledby="upload-entry-title">
+    <section className="upload-entry" aria-labelledby="upload-entry-title"
+      onDragOver={event => event.preventDefault()}
+      onDropCapture={event => {
+        if (canSelectFile) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const files = Array.from(event.dataTransfer.files);
+        if (files.length) onFilesSelected(files);
+      }}>
+      <div className="upload-console">
+        <div className="upload-console-main">
       <header className="upload-entry-heading">
         <div>
-          <h1 id="upload-entry-title">导入诊断文件</h1>
+          <h2 id="upload-entry-title">导入诊断文件</h2>
           <p>选择文件后，系统将在本地识别格式并开始分析。</p>
-        </div>
-        <div className="upload-trust-state" aria-label="本地处理状态">
-          <SafetyCertificateOutlined aria-hidden="true" />
-          <span><strong>仅在本机处理</strong><small>文件不会上传服务器</small></span>
         </div>
       </header>
 
-      <div className="upload-console">
-        <div className="upload-console-main">
           <ParserModeSelect
             value={parserMode}
             traceEnabled={traceEnabled}
             onChange={onParserModeChange}
           />
 
-          {state.status === 'idle' || state.status === 'completed' ? (
-            <UploadZone onFilesSelected={onFilesSelected} multiple={false} />
-          ) : null}
-
-          {progress ? (
-            <AnalysisProgressPanel
-              progress={progress}
-              autoContinueAt={state.status === 'ready' ? state.autoContinueAt : undefined}
-              onCancel={onCancel}
-              onContinue={onContinue}
-            />
+          {canSelectFile || progress ? (
+            <div className="upload-intake-stage">
+              {canSelectFile ? <UploadZone onFilesSelected={onFilesSelected} multiple /> : null}
+              {progress ? (
+                <AnalysisProgressPanel
+                  progress={progress}
+                  autoContinueAt={state.status === 'ready' ? state.autoContinueAt : undefined}
+                  onCancel={onCancel}
+                  onContinue={onContinue}
+                />
+              ) : null}
+            </div>
           ) : null}
 
           {state.status === 'awaiting-confirmation' ? (
@@ -100,8 +108,9 @@ const UploadEntry: React.FC<UploadEntryProps> = ({
               <button type="button" onClick={onReset}>重新选择文件</button>
             </div>
           ) : null}
+          <p className="home-intake-note">独立分析是默认方式；同次复现关联和 A/B 对比保留明确入口。</p>
         </div>
-
+        <div className="home-task-column">{taskPanel}</div>
       </div>
     </section>
   );

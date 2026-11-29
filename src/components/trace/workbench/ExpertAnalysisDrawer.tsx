@@ -2,6 +2,7 @@ import {
   FormEvent,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from 'react';
@@ -87,12 +88,14 @@ const ExpertAnalysisDrawer: React.FC<ExpertAnalysisDrawerProps> = ({
     store.getSnapshot,
   );
   const [activeTab, setActiveTab] = useState<AnalysisTab>('summary');
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [sort, setSort] = useState<'self-time' | 'total-time' | 'sample-hits'>(
     'total-time',
   );
   const [searchInput, setSearchInput] = useState('');
   const [searchIndex, setSearchIndex] = useState(0);
   const [querying, setQuerying] = useState(false);
+  const [queriedTabs, setQueriedTabs] = useState<Set<AnalysisTab>>(() => new Set());
   const [scrollTopByTab, setScrollTopByTab] = useState<Record<AnalysisTab, number>>({
     summary: 0,
     flame: 0,
@@ -101,6 +104,26 @@ const ExpertAnalysisDrawer: React.FC<ExpertAnalysisDrawerProps> = ({
     'event-log': 0,
   });
   const range = interaction.selection ?? interaction.viewport;
+  const activeTabIndex = TABS.findIndex(tab => tab.id === activeTab);
+  const matchesCurrentRange = (resultRange: { startUs: number; endUs: number }) => (
+    resultRange.startUs === range.startUs && resultRange.endUs === range.endUs
+  );
+  const flameChart = clientSnapshot.flameChart
+    && matchesCurrentRange(clientSnapshot.flameChart.range)
+    ? clientSnapshot.flameChart
+    : undefined;
+  const callTree = clientSnapshot.callTree
+    && matchesCurrentRange(clientSnapshot.callTree.range)
+    ? clientSnapshot.callTree
+    : undefined;
+  const bottomUp = clientSnapshot.bottomUp
+    && matchesCurrentRange(clientSnapshot.bottomUp.range)
+    ? clientSnapshot.bottomUp
+    : undefined;
+  const eventLog = clientSnapshot.eventLog
+    && matchesCurrentRange(clientSnapshot.eventLog.range)
+    ? clientSnapshot.eventLog
+    : undefined;
   const visibleTrackIds = useMemo(() => TIMELINE_TRACKS
     .map(track => track.id)
     .filter(trackId => !interaction.hiddenTrackIds.includes(trackId)), [
@@ -109,6 +132,12 @@ const ExpertAnalysisDrawer: React.FC<ExpertAnalysisDrawerProps> = ({
 
   useEffect(() => {
     if (activeTab === 'summary') return;
+    setQueriedTabs(previous => {
+      if (!previous.has(activeTab)) return previous;
+      const next = new Set(previous);
+      next.delete(activeTab);
+      return next;
+    });
     let disposed = false;
     const loadingTimer = window.setTimeout(() => {
       if (!disposed) setQuerying(true);
@@ -122,7 +151,10 @@ const ExpertAnalysisDrawer: React.FC<ExpertAnalysisDrawerProps> = ({
           : client.queryEventLog(range, { trackIds: visibleTrackIds });
     void request.catch(() => undefined).finally(() => {
       window.clearTimeout(loadingTimer);
-      if (!disposed) setQuerying(false);
+      if (!disposed) {
+        setQuerying(false);
+        setQueriedTabs(previous => new Set(previous).add(activeTab));
+      }
     });
     return () => {
       disposed = true;
@@ -293,13 +325,34 @@ const ExpertAnalysisDrawer: React.FC<ExpertAnalysisDrawerProps> = ({
       )}
 
       <div className="trace-analysis-tabs" role="tablist" aria-label="分析视图">
-        {TABS.map(tab => (
+        {TABS.map((tab, index) => (
           <button
             key={tab.id}
+            ref={element => { tabRefs.current[index] = element; }}
+            id={`trace-analysis-tab-${tab.id}`}
             type="button"
             role="tab"
             aria-selected={activeTab === tab.id}
+            aria-controls="trace-analysis-tabpanel"
+            tabIndex={activeTab === tab.id ? 0 : -1}
             onClick={() => setActiveTab(tab.id)}
+            onKeyDown={event => {
+              let nextIndex = activeTabIndex;
+              if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+                nextIndex = (activeTabIndex - 1 + TABS.length) % TABS.length;
+              } else if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+                nextIndex = (activeTabIndex + 1) % TABS.length;
+              } else if (event.key === 'Home') {
+                nextIndex = 0;
+              } else if (event.key === 'End') {
+                nextIndex = TABS.length - 1;
+              } else {
+                return;
+              }
+              event.preventDefault();
+              setActiveTab(TABS[nextIndex].id);
+              tabRefs.current[nextIndex]?.focus();
+            }}
           >
             {tab.label}
           </button>
@@ -327,7 +380,12 @@ const ExpertAnalysisDrawer: React.FC<ExpertAnalysisDrawerProps> = ({
         <p className="trace-export-error" role="alert">Event Log 查询失败，其他标签仍可使用。</p>
       )}
 
-      <div role="tabpanel" className="trace-analysis-tabpanel">
+      <div
+        id="trace-analysis-tabpanel"
+        role="tabpanel"
+        aria-labelledby={`trace-analysis-tab-${activeTab}`}
+        className="trace-analysis-tabpanel"
+      >
         {activeTab === 'summary' && (
           <p>
             当前范围 {(range.startUs / 1_000).toFixed(2)}
@@ -335,22 +393,31 @@ const ExpertAnalysisDrawer: React.FC<ExpertAnalysisDrawerProps> = ({
             CPU 数量表示采样命中次数，不等同于函数真实调用次数。
           </p>
         )}
-        {activeTab === 'flame' && clientSnapshot.flameChart && (
+        {activeTab === 'flame' && flameChart && flameChart.frames.length > 0 && (
           <FlameChartCanvas
-            frames={clientSnapshot.flameChart.frames}
+            frames={flameChart.frames}
             store={store}
             onEscape={onEscape}
           />
         )}
-        {activeTab === 'call-tree' && clientSnapshot.callTree
-          ? renderNodes(clientSnapshot.callTree.nodes, 'call-tree')
+        {activeTab === 'call-tree' && callTree?.nodes.length
+          ? renderNodes(callTree.nodes, 'call-tree')
           : null}
-        {activeTab === 'bottom-up' && clientSnapshot.bottomUp
-          ? renderNodes(clientSnapshot.bottomUp.nodes, 'bottom-up')
+        {activeTab === 'bottom-up' && bottomUp?.nodes.length
+          ? renderNodes(bottomUp.nodes, 'bottom-up')
           : null}
-        {activeTab === 'event-log' && clientSnapshot.eventLog
-          ? renderEvents(clientSnapshot.eventLog.events)
+        {activeTab === 'event-log' && eventLog?.events.length
+          ? renderEvents(eventLog.events)
           : null}
+        {!querying
+          && activeTab !== 'summary'
+          && queriedTabs.has(activeTab)
+          && ((activeTab === 'flame' && (!flameChart || flameChart.frames.length === 0))
+            || (activeTab === 'call-tree' && (!callTree || callTree.nodes.length === 0))
+            || (activeTab === 'bottom-up' && (!bottomUp || bottomUp.nodes.length === 0))
+            || (activeTab === 'event-log' && (!eventLog || eventLog.events.length === 0))) ? (
+              <p role="status">当前范围未返回该分析视图所需的数据。</p>
+            ) : null}
       </div>
     </section>
   );

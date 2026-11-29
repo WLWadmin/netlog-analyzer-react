@@ -16,7 +16,8 @@ import {
   isMonotonicProgress,
   type AnalysisProgress,
 } from './analysisProgress';
-import { cancelActiveAnalysisWorkerTasks } from '../workers/analysisWorkerRegistry';
+import { beginAnalysisWorkerTask, cancelActiveAnalysisWorkerTasks } from '../workers/analysisWorkerRegistry';
+import { cancelTraceWorkerIntake } from '../workers/traceWorkerRegistry';
 import { FileQualityError, type FileQualityReport } from '../parsers/shared/fileQuality';
 
 export const RESULT_READY_HOLD_MS = 3_000;
@@ -181,11 +182,13 @@ export function analysisIntakeReducer(
 interface UseAnalysisIntakeOptions {
   registry: FileFormatRegistry;
   onResult?(result: unknown, parserId: FileParserId): void | Promise<void>;
+  onDiscard?(result: unknown): void;
 }
 
 export function useAnalysisIntake({
   registry,
   onResult,
+  onDiscard,
 }: UseAnalysisIntakeOptions) {
   const [state, dispatch] = useReducer(analysisIntakeReducer, { status: 'idle' });
   const activeTaskIdRef = useRef<string | undefined>(undefined);
@@ -207,7 +210,8 @@ export function useAnalysisIntake({
     const pending = pendingResultRef.current;
     if (pending?.timer) clearTimeout(pending.timer);
     pendingResultRef.current = undefined;
-  }, []);
+    if (pending) onDiscard?.(pending.result);
+  }, [onDiscard]);
 
   const releaseActiveInput = useCallback(() => {
     const payload = activeInputRef.current?.payload;
@@ -219,8 +223,12 @@ export function useAnalysisIntake({
 
   const begin = useCallback((taskId: string) => {
     clearPendingResult();
-    if (activeTaskIdRef.current) cancelActiveAnalysisWorkerTasks();
+    if (activeTaskIdRef.current) {
+      cancelActiveAnalysisWorkerTasks(activeTaskIdRef.current);
+      cancelTraceWorkerIntake(activeTaskIdRef.current);
+    }
     releaseActiveInput();
+    beginAnalysisWorkerTask(taskId);
     activeTaskIdRef.current = taskId;
     taskStartedAtRef.current = Date.now();
     dispatch({ type: 'probing', taskId });
@@ -292,7 +300,10 @@ export function useAnalysisIntake({
           if (isActive(taskId)) dispatch({ type: 'parsing', taskId, parserId });
         },
       );
-      if (!isActive(taskId)) return;
+      if (!isActive(taskId)) {
+        onDiscard?.(result);
+        return;
+      }
       const readyAt = Date.now();
       const readyProgress = buildAnalysisProgress({
         taskId,
@@ -335,7 +346,7 @@ export function useAnalysisIntake({
         ...(error instanceof FileQualityError ? { qualityReport: error.qualityReport } : {}),
       });
     }
-  }, [continueToResult, isActive, registry]);
+  }, [continueToResult, isActive, registry, onDiscard]);
 
   const prepare = useCallback(async (
     input: ParseInput,
@@ -343,7 +354,14 @@ export function useAnalysisIntake({
   ) => {
     const isNewTask = activeTaskIdRef.current !== input.taskId;
     clearPendingResult();
-    if (isNewTask) releaseActiveInput();
+    if (isNewTask) {
+      if (activeTaskIdRef.current) {
+        cancelActiveAnalysisWorkerTasks(activeTaskIdRef.current);
+        cancelTraceWorkerIntake(activeTaskIdRef.current);
+      }
+      releaseActiveInput();
+      beginAnalysisWorkerTask(input.taskId);
+    }
     activeTaskIdRef.current = input.taskId;
     activeInputRef.current = input;
     if (isNewTask || taskStartedAtRef.current === undefined) {
@@ -406,7 +424,10 @@ export function useAnalysisIntake({
 
   const cancel = useCallback(() => {
     clearPendingResult();
-    if (activeTaskIdRef.current) cancelActiveAnalysisWorkerTasks();
+    if (activeTaskIdRef.current) {
+      cancelActiveAnalysisWorkerTasks(activeTaskIdRef.current);
+      cancelTraceWorkerIntake(activeTaskIdRef.current);
+    }
     releaseActiveInput();
     activeTaskIdRef.current = undefined;
     taskStartedAtRef.current = undefined;
@@ -428,6 +449,11 @@ export function useAnalysisIntake({
 
   useEffect(() => () => {
     clearPendingResult();
+    if (activeTaskIdRef.current) {
+      cancelActiveAnalysisWorkerTasks(activeTaskIdRef.current);
+      cancelTraceWorkerIntake(activeTaskIdRef.current);
+    }
+    activeTaskIdRef.current = undefined;
     releaseActiveInput();
   }, [clearPendingResult, releaseActiveInput]);
 

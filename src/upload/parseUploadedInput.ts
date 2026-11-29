@@ -14,6 +14,7 @@ import { FileQualityError, parseNetlogJson } from '../parsers/shared/fileQuality
 import { isTraceAnalysisEnabled } from './traceUploadFeature';
 import type { AnalysisProgress } from './analysisProgress';
 import type { TraceWorkbenchClient } from '../workbench/client';
+import type { WorkerClientOptions } from '../workers/workerClient';
 import { isTraceWorkbenchEnabled } from '../workbench/featureFlag';
 import {
   isFileStreamParseSession,
@@ -126,11 +127,15 @@ export async function parseUploadedInput(options: {
   fileTypeHint?: UploadFileTypeHint;
   containerHint?: 'plain' | 'gzip';
   useWorker: boolean;
+  replacement?: WorkerClientOptions['replacement'];
   taskId?: string;
+  traceOwnerId?: string;
+  isCancelled?: () => boolean;
   onProgress?: (phase: string) => void;
   onStructuredProgress?: (progress: AnalysisProgress) => void;
 }): Promise<UploadedParseResult> {
-  cancelActiveTraceWorkerTask();
+  // A stale validation completion must not cancel a newer intake of this owner.
+  if (!options.isCancelled?.()) cancelActiveTraceWorkerTask(options.traceOwnerId);
   const {
     data,
     isTextLog = false,
@@ -142,6 +147,9 @@ export async function parseUploadedInput(options: {
     onProgress,
     onStructuredProgress,
   } = options;
+  if (options.replacement && options.replacement.kind !== fileTypeHint) {
+    throw new Error('更新文件格式与所选来源不匹配');
+  }
   // Worker request IDs identify internal RPCs, not the upload. The intake
   // reducer rejects other task IDs, so project progress at this boundary.
   let lastWorkerProgress: AnalysisProgress | undefined;
@@ -189,7 +197,7 @@ export async function parseUploadedInput(options: {
       : streamSession ?? sourceFile!;
     if (useWorker) {
       const { parseLogInWorker } = await import('../workers/workerClient');
-      const { result } = await parseLogInWorker(logInput, { onProgress, onStructuredProgress: onWorkerProgress });
+      const { result } = await parseLogInWorker(logInput, { intakeTaskId: taskId, onProgress, onStructuredProgress: onWorkerProgress });
       return { kind: 'log', result };
     }
     const text = typeof logInput === 'string'
@@ -207,9 +215,22 @@ export async function parseUploadedInput(options: {
       throw new Error('当前浏览器不支持 Worker，无法安全解析 Trace');
     }
     const { inspectTraceUploadInWorker } = await import('../workers/traceWorkerClient');
+    const assertTraceIntakeCurrent = () => {
+      if (!options.isCancelled?.()) return;
+      throw new TraceWorkerError({
+        code: 'TRACE_CANCELLED',
+        stage: 'reading-file',
+        message: '已请求取消 Trace 分析，资源关闭仍待确认',
+        recoverable: true,
+      });
+    };
+    // Cancellation can happen while the dedicated client chunk is loading.
+    assertTraceIntakeCurrent();
     const traceStartedAt = Date.now();
     const task = inspectTraceUploadInWorker(streamSession ?? sourceFile, {
       hint: 'trace',
+      ownerId: options.traceOwnerId,
+      intakeTaskId: taskId,
       container: streamSession?.container ?? containerHint,
       enableWorkbench: isTraceWorkbenchEnabled(),
       onProgress: (progress: TraceTaskProgress) => {
@@ -239,6 +260,10 @@ export async function parseUploadedInput(options: {
       },
     });
     const outcome = await task.promise;
+    if (options.isCancelled?.()) {
+      if (outcome.kind === 'trace') await outcome.workbench?.close();
+      assertTraceIntakeCurrent();
+    }
     if (outcome.kind === 'trace') {
       if (!isTraceAnalysisEnabled()) {
         await outcome.workbench?.close();
@@ -273,7 +298,7 @@ export async function parseUploadedInput(options: {
       const { result, rawData, rawDataId } = await parseHarInWorker(
         data,
         repairInfo,
-        { onProgress, onStructuredProgress: onWorkerProgress },
+        { replacement: options.replacement, intakeTaskId: taskId, onProgress, onStructuredProgress: onWorkerProgress },
       );
       return { kind: 'har', result, rawData, rawDataId };
     }
@@ -303,9 +328,11 @@ export async function parseUploadedInput(options: {
     ) => {
       const { parseLargeNetlogFileInWorker } = await import('../workers/workerClient');
       return parseLargeNetlogFileInWorker(input, {
+        intakeTaskId: taskId,
         onProgress,
         onStructuredProgress: onWorkerProgress,
         singleScanDataset,
+        replacement: options.replacement,
       });
     };
     let largeNetlogResult: Awaited<ReturnType<typeof parseLargeNetlog>>;
@@ -313,6 +340,8 @@ export async function parseUploadedInput(options: {
       largeNetlogResult = await parseLargeNetlog(streamSession ?? sourceFile, singleScanDataset);
     } catch (error) {
       if (error instanceof FileQualityError) throw error;
+      if (error instanceof Error && (error.name === 'WorkerCancellationError'
+        || error.name === 'WorkerTimeoutError' || error.name === 'WorkerResourceStopError')) throw error;
       if (!singleScanDataset) throw error;
       console.warn('[netlog-large]', {
         event: 'parseUploadedInput:single-scan-fallback',
@@ -351,7 +380,7 @@ export async function parseUploadedInput(options: {
     const { parseNetlogInWorker } = await import('../workers/workerClient');
     const { events, result, rawData, rawDataId } = await parseNetlogInWorker(
       data,
-      { onProgress, onStructuredProgress: onWorkerProgress },
+      { replacement: options.replacement, intakeTaskId: taskId, onProgress, onStructuredProgress: onWorkerProgress },
     );
     return { kind: 'netlog', result, events, rawData, rawDataId, dataset: unavailableNetlogDatasetState };
   }

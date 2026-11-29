@@ -9,6 +9,7 @@ import type { WorkbenchTimelineEventDto } from '../../../workbench/protocol';
 import {
   hitTestTimelineEvent,
   panTimelineRange,
+  timelineEventOverlapsRange,
   timeToX,
   xToTime,
   zoomTimelineRange,
@@ -36,6 +37,7 @@ const OVERVIEW_HEIGHT = 48;
 const TRACK_HEIGHT = 46;
 const EVENT_LANE_HEIGHT = 10;
 const MAX_EVENT_LANES = 3;
+const TEXT_EVENT_LIMIT = 100;
 
 function eventLabel(event: WorkbenchTimelineEventDto): string {
   const status = event.status ? `，状态 ${event.status}` : '';
@@ -79,16 +81,29 @@ const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     [activeTracks],
   );
   const orderedEvents = useMemo(() => events
-    .filter(event => activeTrackIds.has(event.trackId as TimelineTrackDefinition['id']))
+    .filter(event => (
+      activeTrackIds.has(event.trackId as TimelineTrackDefinition['id'])
+      && timelineEventOverlapsRange(event, renderedViewport)
+    ))
     .sort((left, right) => (
       left.startUs - right.startUs || left.id.localeCompare(right.id)
-    )), [activeTrackIds, events]);
+    )), [activeTrackIds, events, renderedViewport]);
   const selectedIndex = orderedEvents.findIndex(
     event => event.id === snapshot.selectedEventId,
   );
-  const accessibleEvents = selectedIndex < 0
-    ? orderedEvents.slice(0, 5)
-    : orderedEvents.slice(Math.max(0, selectedIndex - 2), selectedIndex + 3);
+  const accessibleStart = selectedIndex < 0
+    ? 0
+    : Math.max(
+        0,
+        Math.min(
+          selectedIndex - Math.floor(TEXT_EVENT_LIMIT / 2),
+          orderedEvents.length - TEXT_EVENT_LIMIT,
+        ),
+      );
+  const accessibleEvents = orderedEvents.slice(
+    accessibleStart,
+    accessibleStart + TEXT_EVENT_LIMIT,
+  );
   const eventLanes = useMemo(() => {
     const laneEnds = new Map<string, number[]>();
     const lanes = new Map<string, number>();
@@ -105,6 +120,16 @@ const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     }
     return lanes;
   }, [orderedEvents]);
+  const eventsByTrackLane = useMemo(() => {
+    const indexed = new Map<string, WorkbenchTimelineEventDto[][]>();
+    for (const event of orderedEvents) {
+      const lane = eventLanes.get(event.id) ?? 0;
+      const lanes = indexed.get(event.trackId) ?? [];
+      (lanes[lane] ??= []).push(event);
+      indexed.set(event.trackId, lanes);
+    }
+    return indexed;
+  }, [eventLanes, orderedEvents]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -322,13 +347,39 @@ const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     ))];
     store.selectEvent(next.id);
     if (extendSelection) {
-      const anchor = snapshot.selection?.startUs ?? next.startUs;
+      const currentEvent = selectedIndex >= 0 ? orderedEvents[selectedIndex] : next;
       store.setSelection({
-        startUs: anchor,
-        endUs: next.startUs + next.durationUs,
+        startUs: Math.min(
+          snapshot.selection?.startUs ?? currentEvent.startUs,
+          next.startUs,
+        ),
+        endUs: Math.max(
+          snapshot.selection?.endUs
+            ?? currentEvent.startUs + currentEvent.durationUs,
+          next.startUs + next.durationUs,
+        ),
       });
     }
   };
+
+  const selectBoundary = (edge: 'first' | 'last') => {
+    const next = edge === 'first'
+      ? orderedEvents[0]
+      : orderedEvents[orderedEvents.length - 1];
+    if (next) store.selectEvent(next.id);
+  };
+
+  const selectedEvent = orderedEvents.find(
+    event => event.id === snapshot.selectedEventId,
+  );
+  const hoveredEvent = orderedEvents.find(
+    event => event.id === snapshot.hoveredEventId,
+  );
+  const emptyMessage = activeTracks.length === 0
+    ? '当前没有展开且可见的时间轴轨道。'
+    : orderedEvents.length === 0
+      ? '当前显示范围内没有可绘制事件。'
+      : '';
 
   return (
     <section className="trace-timeline-viewport" aria-labelledby="trace-timeline-heading">
@@ -374,13 +425,17 @@ const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
         className="trace-timeline-canvas"
         role="application"
         tabIndex={0}
-        aria-label="Timeline 画布。使用左右方向键移动事件，Shift 加方向键扩展选区，Enter 打开详情，Escape 返回。"
+        aria-describedby="trace-timeline-keyboard-help trace-timeline-state"
+        aria-label="Timeline 画布"
         onKeyDown={event => {
           if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
             event.preventDefault();
             selectRelative(event.key === 'ArrowLeft' ? -1 : 1, event.shiftKey);
-          } else if (event.key === 'Enter' && snapshot.selectedEventId) {
-            onOpenDetail(snapshot.selectedEventId);
+          } else if (event.key === 'Home' || event.key === 'End') {
+            event.preventDefault();
+            selectBoundary(event.key === 'Home' ? 'first' : 'last');
+          } else if (event.key === 'Enter' && selectedEvent) {
+            onOpenDetail(selectedEvent.id);
           } else if (event.key === 'Escape') {
             onEscape();
           }
@@ -396,7 +451,7 @@ const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
             return;
           }
           const match = hitTestTimelineEvent(
-            orderedEvents.filter(candidate => eventLanes.get(candidate.id) === target.lane),
+            eventsByTrackLane.get(target.trackId)?.[target.lane] ?? [],
             target,
           );
           store.setHoveredEvent(match?.id);
@@ -407,7 +462,7 @@ const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
           const match = target.lane === undefined
             ? undefined
             : hitTestTimelineEvent(
-                orderedEvents.filter(candidate => eventLanes.get(candidate.id) === target.lane),
+                eventsByTrackLane.get(target.trackId)?.[target.lane] ?? [],
                 target,
               );
           const dragged = dragStartX.current !== null
@@ -433,12 +488,19 @@ const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
           ));
         }}
       />
-      <p className="trace-timeline-selection" aria-live="polite">
-        {snapshot.selectedEventId
-          ? `已选择 ${orderedEvents.find(event => event.id === snapshot.selectedEventId)?.name ?? '事件'}`
-          : snapshot.hoveredEventId
-            ? `当前悬浮 ${orderedEvents.find(event => event.id === snapshot.hoveredEventId)?.name ?? '事件'}`
-            : '尚未选择事件'}
+      <p id="trace-timeline-keyboard-help" className="trace-timeline-selection">
+        左右方向键移动事件，Shift 加方向键扩展选区，Home/End 跳到边界，
+        Enter 打开详情，Escape 返回。
+      </p>
+      <p id="trace-timeline-state" className="trace-timeline-selection" aria-live="polite">
+        {emptyMessage
+          || (selectedEvent
+            ? `已选择 ${selectedEvent.name}`
+            : snapshot.selectedEventId
+              ? '已选择事件不在当前可见轨道或时间范围内'
+              : hoveredEvent
+                ? `当前悬浮 ${hoveredEvent.name}`
+                : '尚未选择事件')}
       </p>
       <ul className="trace-timeline-a11y-events" aria-label="当前事件及邻近事件">
         {accessibleEvents.map(event => (
@@ -449,6 +511,12 @@ const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
           </li>
         ))}
       </ul>
+      {orderedEvents.length > TEXT_EVENT_LIMIT && (
+        <p className="trace-timeline-selection">
+          文本明细显示 {accessibleEvents.length} / {orderedEvents.length} 个当前范围事件；
+          缩小时间范围可复核其余事件。
+        </p>
+      )}
     </section>
   );
 };

@@ -1,8 +1,8 @@
-import { useState } from 'react';
+import { useFileViewState } from '../contexts/useFileViewState';
 import { NETLOG_STATE_PAGE_SIZE, type NetlogStatePageQuery, type NetlogStatePaging } from '../workers/netlogStatePaging';
 
-export function useNetlogStatePaging(view?: NetlogStatePaging) {
-  const [statePage, setStatePage] = useState<NetlogStatePageQuery>({ pages: {} });
+export function useNetlogStatePaging(owner: object, module: string, view?: NetlogStatePaging) {
+  const [statePage, setStatePage] = useFileViewState<NetlogStatePageQuery>(owner, `netlog-state-${module}`, 'pages', { pages: {} });
   const pagination = (field: string) => ({
     current: view?.paging?.pages[field] ?? 1,
     total: view?.paging?.totals[field] ?? 0,

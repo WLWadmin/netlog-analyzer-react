@@ -110,6 +110,21 @@ function result(): AnalysisResult {
 }
 
 describe('NetLog forbidden conclusions', () => {
+  it('does not turn a DNS error summary into final failure of every related request', () => {
+    const input = result();
+    input.connectionFailures = [];
+    input.urlRequests.forEach(item => {
+      delete item.error;
+      item.status = '200';
+      item.statusCode = 200;
+      item.outcome = { state: 'succeeded', terminalCode: 0, directErrorCount: 1 };
+    });
+    const card = netlogToCards(input, []).find(item => item.id.startsWith('netlog-dns-detail'));
+    expect(card).toBeDefined();
+    expect(card?.conclusion).not.toContain('所有相关请求均无法完成');
+    expect(card?.conclusion).toContain('REQUEST_ALIVE END');
+    expect(card?.limitations?.join(' ')).toContain('不能证明所有相关请求最终失败');
+  });
   it('does not substitute DNS event counts or proxy environment coverage for affected requests', () => {
     const input = result();
     input.failedDomains.forEach(domain => { domain.count = 35; });

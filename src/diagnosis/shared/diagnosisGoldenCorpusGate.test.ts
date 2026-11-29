@@ -96,7 +96,7 @@ function netlogOutput(code: number): string {
     events: [
       { time: '0', type: 111, phase: 1, source: { id: 10, type: 1 }, params: { url: 'https://api.example.test/v1/resource', method: 'GET' } },
       { time: '20', type: 1, phase: 0, source: { id: 10, type: 1 }, params: { net_error: code } },
-      { time: '30', type: 2, phase: 2, source: { id: 10, type: 1 }, params: {} },
+      { time: '30', type: 2, phase: 2, source: { id: 10, type: 1 }, params: { net_error: code } },
     ],
   });
   expect(result.urlRequests[0].duration).toBe(30);
@@ -112,7 +112,7 @@ function quicFallbackOutput(): string {
       { time: '0', type: 111, phase: 1, source: { id: 10, type: 1 }, params: { url: 'https://api.example.test/v1/resource', method: 'GET' } },
       { time: '10', type: 252, phase: 0, source: { id: 20, type: 10 }, params: { source_dependency: { id: 10, type: 1 }, error_code: 42 } },
       { time: '20', type: 181, phase: 0, source: { id: 10, type: 1 }, params: { status_code: 200 } },
-      { time: '30', type: 2, phase: 2, source: { id: 10, type: 1 }, params: {} },
+      { time: '30', type: 2, phase: 2, source: { id: 10, type: 1 }, params: { net_error: 0 } },
     ],
   });
   expect(result.urlRequests[0].duration).toBe(30);

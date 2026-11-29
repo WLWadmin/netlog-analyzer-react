@@ -1,11 +1,14 @@
 import { useMemo } from 'react';
-import { Card, Table, Tag, Alert } from 'antd';
+import { Alert, Button, Card, Collapse, Space, Table, Tag, Typography } from 'antd';
 import { SafetyCertificateOutlined, BarChartOutlined, LockOutlined, GlobalOutlined, WarningOutlined, BulbOutlined } from '@ant-design/icons';
 import { PieChart, Pie, Cell, Tooltip, Legend, ResponsiveContainer, BarChart, Bar, XAxis, YAxis } from 'recharts';
 import { AnalysisResult, SslIssue } from '../../parsers/netlog/parser';
 import { getNetErrorDescription } from '../../parsers/netlog/constants';
 import { SLOW_SSL_MS, VERY_SLOW_SSL_MS, TOP_PREVIEW_COUNT } from '../../constants/analysisThresholds';
 import { HealthAssessmentCard, HealthAssessment } from '../../components/shared/HealthAssessmentCard';
+import { getFileIdentity } from '../../contexts/fileIdentity';
+import { useFileViewState } from '../../contexts/useFileViewState';
+import { useNavigation } from '../../contexts/NavigationContext';
 import { StatusTag } from '../../components/shared/StatusTag';
 
 // 版本颜色
@@ -73,6 +76,111 @@ function getSslIssueHint(issue: SslIssue): string {
   if (code === -201) return '证书已过期 — 检查系统时间是否正确';
   return '';
 }
+
+const SSL_ISSUE_INITIAL_COUNT = 50;
+const SSL_ISSUE_BATCH_SIZE = 300;
+const INITIAL_ISSUE_VIEW = { visible: SSL_ISSUE_INITIAL_COUNT, paged: false };
+
+const SslIssueRows: React.FC<{
+  result: AnalysisResult;
+  error: number;
+  issues: readonly SslIssue[];
+  fallbackKeys: WeakMap<SslIssue, number>;
+}> = ({ result, error, issues, fallbackKeys }) => {
+  const { navigateTo } = useNavigation();
+  const [view, setView] = useFileViewState(result, `netlog-ssl-issue-${error}`, 'rows', INITIAL_ISSUE_VIEW);
+  const visibleCount = Math.min(view.visible, issues.length);
+  const remaining = issues.length - visibleCount;
+
+  return (
+    <div aria-label="错误事件明细" role="region">
+      <Table<SslIssue>
+        size="small"
+        virtual
+        scroll={{ x: 950, y: 380 }}
+        dataSource={view.paged ? issues : issues.slice(0, visibleCount)}
+        pagination={view.paged ? { pageSize: SSL_ISSUE_INITIAL_COUNT, showSizeChanger: false } : false}
+        rowKey={issue => issue.event.originalEventId ?? `record-${fallbackKeys.get(issue)}`}
+        columns={[
+          { title: '主机', key: 'host', width: 170,
+            render: (_, issue) => typeof issue.host === 'string' && issue.host !== 'unknown' && issue.host ? issue.host : '主机未记录' },
+          { title: '事件类型', key: 'event', width: 280, render: (_, issue) => <code>{issue.event.typeName}</code> },
+          { title: '阶段', key: 'phase', width: 80, render: (_, issue) => issue.event.phaseName },
+          { title: 'Source ID', key: 'source', width: 95, render: (_, issue) => issue.event.source.id },
+          { title: '证书颁发者', key: 'issuer', width: 165, render: (_, issue) => {
+            const issuer = issue.event.params.issuer || issue.event.params.cert_issuer;
+            return issue.category === 'cert' && typeof issuer === 'string' && issuer ? issuer : '—';
+          } },
+          { title: '证据', key: 'evidence', width: 160, render: (_, issue) => {
+            const id = issue.event.originalEventId;
+            return <Button type="link" size="small" onClick={() => navigateTo({
+              tab: 'expert', fileType: 'netlog', targetFile: getFileIdentity(result),
+              source: 'SSL/TLS 问题详情',
+              ...(id === undefined
+                ? { filters: { sourceId: String(issue.event.source.id) } }
+                : { scrollTo: { type: 'event' as const, id } }),
+            })}>{id === undefined ? '查看 Source 事件' : `查看原事件 #${id}`}</Button>;
+          } },
+        ]}
+      />
+      {!view.paged && (
+        <Space wrap size={[12, 8]} style={{ marginTop: 10 }}>
+          <Typography.Text type="secondary" role="status">已加载 {visibleCount.toLocaleString()} / {issues.length.toLocaleString()} 条</Typography.Text>
+          {remaining > 0 && <>
+            <Button onClick={() => setView(current => ({ ...current, visible: current.visible + SSL_ISSUE_BATCH_SIZE }))}>
+              加载更多（{Math.min(remaining, SSL_ISSUE_BATCH_SIZE).toLocaleString()} 条）
+            </Button>
+            <Button type="link" onClick={() => setView(current => ({ ...current, paged: true }))}>查看全部（分页）</Button>
+          </>}
+        </Space>
+      )}
+    </div>
+  );
+};
+
+export const SslIssueGroups: React.FC<{ result: AnalysisResult }> = ({ result }) => {
+  const [open, setOpen] = useFileViewState(result, 'netlog-ssl-issues', 'open', '');
+  const { groups, fallbackKeys } = useMemo(() => {
+    const grouped = new Map<number, SslIssue[]>();
+    const fallbackKeys = new WeakMap<SslIssue, number>();
+    result.sslIssues?.forEach((issue, index) => {
+      const group = grouped.get(issue.error);
+      if (group) group.push(issue);
+      else grouped.set(issue.error, [issue]);
+      if (issue.event.originalEventId === undefined) fallbackKeys.set(issue, index);
+    });
+    return { groups: Array.from(grouped.entries()).sort((a, b) => b[1].length - a[1].length), fallbackKeys };
+  }, [result]);
+
+  if (!groups.length) return null;
+  const total = result.sslIssues.length;
+  return (
+    <Card title={<span><WarningOutlined /> SSL/TLS 问题详情</span>} style={{ marginBottom: 16 }}>
+      <Typography.Paragraph type="secondary">
+        当前分析结果记录了 {total.toLocaleString()} 条错误事件，共 {groups.length.toLocaleString()} 种错误码。
+        同一连接可能记录多条事件。
+      </Typography.Paragraph>
+      <Collapse accordion destroyOnHidden activeKey={open ? [open] : []} onChange={keys => setOpen(keys[0] ?? '')}
+        items={groups.map(([error, issues]) => {
+          const issue = issues[0];
+          const hint = getSslIssueHint(issue);
+          return {
+            key: String(error),
+            label: <Space wrap size={8}>
+              <Tag color={issue.category === 'cert' ? 'red' : 'orange'}>{error}</Tag>
+              <strong>{getNetErrorDescription(error)}</strong>
+              <Typography.Text type="secondary">{issues.length.toLocaleString()} 条事件</Typography.Text>
+            </Space>,
+            children: <>
+              {hint && <Typography.Paragraph type="secondary"><BulbOutlined /> {hint}</Typography.Paragraph>}
+              <SslIssueRows result={result} error={error} issues={issues} fallbackKeys={fallbackKeys} />
+            </>,
+          };
+        })}
+      />
+    </Card>
+  );
+};
 
 function assessSSLHealth(result: AnalysisResult): HealthAssessment {
   const findings: HealthAssessment['findings'] = [];
@@ -251,15 +359,13 @@ function assessSSLHealth(result: AnalysisResult): HealthAssessment {
     }
   }
 
-  // 5. Check if proxy might be interfering with SSL
+  // Proxy configuration is context unless the same TLS chain supplies evidence.
   if (result.proxyInfo.hasProxy || result.proxyInfo.isVPN) {
     findings.push({
-      icon: '⚠️',
-      text: `检测到代理/VPN 环境（${result.proxyInfo.proxyType || '未知'}），代理可能导致 SSL 握手异常或证书替换`,
-      severity: 'warning',
+      icon: 'ℹ️',
+      text: `有代理配置或 VPN 线索（${result.proxyInfo.proxyType || '未知'}）。如有握手失败，核对同一请求的代理事件和证书链。`,
+      severity: 'info',
     });
-    score -= 10;
-    suggestions.push('代理/VPN 可能干扰 SSL 握手，尝试关闭代理后对比测试');
   }
 
   // Determine overall status
@@ -448,7 +554,7 @@ const SSLTab: React.FC<SSLTabProps> = ({ result }) => {
             </ResponsiveContainer>
           );
         })()}
-        {unknownTlsVersionEventCount > 0 && (
+        {unknownTlsVersionEventCount > 0 && Object.keys(versions).length > 0 && (
           <Alert
             type="info"
             showIcon
@@ -509,45 +615,7 @@ const SSLTab: React.FC<SSLTabProps> = ({ result }) => {
         <Table dataSource={hostData} columns={hostColumns} rowKey="host" pagination={false} size="small" scroll={{ y: 400 }} />
       </Card>
 
-      {/* SSL/TLS Issues */}
-      {(result.sslIssues?.length || 0) > 0 && (
-        <Card title={<span><WarningOutlined /> SSL/TLS 问题详情</span>} style={{ marginBottom: 16, background: 'var(--bg-elevated)', borderColor: 'var(--border-color)' }}>
-          {result.sslIssues.map((issue, i) => {
-            const evt = issue.event;
-            const issuer = evt.params.issuer || evt.params.cert_issuer || '-';
-            const errorHint = getSslIssueHint(issue);
-            const tagColor = issue.category === 'cert' ? 'red' : issue.category === 'timeout' ? 'orange' : 'volcano';
-
-            return (
-              <Alert
-                key={i}
-                message={
-                  <span style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
-                    {issue.host} — {getSslIssueLabel(issue.category)}
-                  </span>
-                }
-                description={
-                  <div style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
-                    <div>
-                      错误码: <Tag color={tagColor}>{issue.error}</Tag>
-                      <span style={{ marginLeft: 6 }}>{getNetErrorDescription(issue.error)}</span>
-                    </div>
-                    <div>事件: <code>{evt.typeName}</code></div>
-                    {issue.category === 'cert' && issuer !== '-' && <div>证书颁发者: <code>{issuer}</code></div>}
-                    {errorHint && (
-                      <div style={{ marginTop: 4, padding: '6px 10px', background: 'rgba(251, 191, 36, 0.06)', borderRadius: 6, border: '1px solid rgba(251, 191, 36, 0.15)', fontSize: 12 }}>
-                        <BulbOutlined /> {errorHint}
-                      </div>
-                    )}
-                  </div>
-                }
-                type={issue.category === 'cert' ? 'error' : 'warning'}
-                style={{ marginBottom: 8, background: 'var(--bg-surface)', borderRadius: 12 }}
-              />
-            );
-          })}
-        </Card>
-      )}
+      <SslIssueGroups result={result} />
     </>
   );
 };

@@ -38,6 +38,7 @@ import { useExportPreview } from './useExportPreview';
 interface DiagnosticCardProps {
   card: DiagnosticCardType;
   index?: number;
+  showEvidenceNavigation?: boolean;
 }
 
 // ========== 类别图标映射 ==========
@@ -128,7 +129,11 @@ const evidenceSourceClassMap = {
   derived: 'diagnostic-source-tag--derived',
 };
 
-const DiagnosticCardComponent: React.FC<DiagnosticCardProps> = ({ card, index }) => {
+const DiagnosticCardComponent: React.FC<DiagnosticCardProps> = ({
+  card,
+  index,
+  showEvidenceNavigation = true,
+}) => {
   const { openExportPreview, exportPreview } = useExportPreview(card);
   const [expandedEvidence, setExpandedEvidence] = useState(false);
   const [expandedActions, setExpandedActions] = useState(false);
@@ -145,6 +150,8 @@ const DiagnosticCardComponent: React.FC<DiagnosticCardProps> = ({ card, index })
       filename: `诊断-${card.category}-${Date.now()}.md`,
       mime: 'text/markdown;charset=utf-8',
       text: report,
+      formatLabel: 'Markdown',
+      scopeLabel: '当前诊断卡片：脱敏摘要',
     });
   };
 
@@ -231,7 +238,7 @@ const DiagnosticCardComponent: React.FC<DiagnosticCardProps> = ({ card, index })
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          {evidenceTargets.map((t, idx) => (
+          {showEvidenceNavigation && evidenceTargets.map((t, idx) => (
             <Button
               key={`${t.kind}-${idx}`}
               size="small"

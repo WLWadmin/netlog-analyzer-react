@@ -87,7 +87,7 @@ function dnsFailureFixture() {
         type: 2,
         phase: 2,
         source: { id: 30, type: 1 },
-        params: {},
+        params: { net_error: -105 },
       }),
     ],
   };
@@ -211,11 +211,14 @@ describe('NetLog parser fixture characterization', () => {
     expect(events[0].source).toEqual(expect.objectContaining({ id: 7, type: 2 }));
   });
 
-  test('rejects a malformed event with an indexed structure error', () => {
-    expect(() => parseLog({
+  test('quarantines a malformed record with its original indexed structure locator', () => {
+    const { result, events } = parseLog({
       constants: {},
       events: [{ type: 1, time: '1', source: { id: 1, type: 1 } }, null],
-    })).toThrow('NetLog events[1] 缺少 source、type 或 time');
+    });
+    expect(events).toHaveLength(1);
+    expect(result.qualityReport?.assessment?.availability).toBe('partial');
+    expect(result.qualityReport?.issues[0].samples[0]).toEqual({ jsonPath: '$.events[1]', eventId: 1 });
   });
 
   test('rejects a root that also contains another strong format structure', () => {
@@ -314,7 +317,7 @@ describe('NetLog parser fixture characterization', () => {
         event({ time: '20', type: 2, phase: 2, source: { id: 80, type: 1 } }),
         event({ time: '30', type: 111, phase: 1, source: { id: 81, type: 1 }, params: { url: 'https://api.example.com/fail' } }),
         event({ time: '40', type: 1, source: { id: 81, type: 1 }, params: { net_error: -105 } }),
-        event({ time: '50', type: 2, phase: 2, source: { id: 81, type: 1 } }),
+        event({ time: '50', type: 2, phase: 2, source: { id: 81, type: 1 }, params: { net_error: -105 } }),
       ],
     });
 

@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -18,6 +19,7 @@ import {
   isTraceStage5Enabled,
   isTraceStage6Enabled,
 } from '../../../workbench/featureFlag';
+import { timelineEventOverlapsRange } from '../../../workbench/timelineGeometry';
 import { TimelineInteractionStore } from '../../../workbench/timelineInteractionStore';
 import {
   isCoreTimelineTrackId,
@@ -57,6 +59,19 @@ function focusedRange(detail: WorkbenchEventDetailDto) {
     startUs: detail.startUs - padding,
     endUs: detail.startUs + detail.durationUs + padding,
   };
+}
+
+export function subscribeToSelectedEventChanges(
+  store: TimelineInteractionStore,
+  onChange: (selectedEventId: string | undefined) => void,
+) {
+  let selectedEventId = store.getSnapshot().selectedEventId;
+  return store.subscribe(() => {
+    const nextSelectedEventId = store.getSnapshot().selectedEventId;
+    if (selectedEventId === nextSelectedEventId) return;
+    selectedEventId = nextSelectedEventId;
+    onChange(nextSelectedEventId);
+  });
 }
 
 function insightRange(insight: WorkbenchInsight) {
@@ -158,6 +173,12 @@ const TraceTimelineWorkbench: React.FC<TraceTimelineWorkbenchProps> = ({
   const [selectionError, setSelectionError] = useState('');
   const [evidenceError, setEvidenceError] = useState('');
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [detailsInvalidated, setDetailsInvalidated] = useState(false);
+  const [narrowDetail, setNarrowDetail] = useState(() => (
+    typeof window !== 'undefined'
+      && typeof window.matchMedia === 'function'
+      && window.matchMedia('(max-width: 1024px)').matches
+  ));
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [advancedTopic, setAdvancedTopic] = useState<AdvancedTopic>('layout');
   const [queryOpened, setQueryOpened] = useState(false);
@@ -173,6 +194,13 @@ const TraceTimelineWorkbench: React.FC<TraceTimelineWorkbenchProps> = ({
   >>([]);
   const pendingEvidenceFocus = useRef<string | undefined>(undefined);
   const mainRef = useRef<HTMLElement>(null);
+  const analysisDrawerRef = useRef<HTMLElement>(null);
+  const drawerWasOpen = useRef(false);
+  const detailRevision = useRef(0);
+  const evidenceRevision = useRef(0);
+  const [detailOwnerEventId, setDetailOwnerEventId] = useState<string | null>(null);
+  const [evidenceOwnerEventId, setEvidenceOwnerEventId] = useState<string | null>(null);
+  const evidenceSelectionEventId = useRef(interaction.selectedEventId);
   const focusAdvancedRange = (range: { startUs: number; endUs: number }) => {
     const duration = Math.max(range.endUs - range.startUs, 50_000);
     store.navigateTo({
@@ -196,6 +224,40 @@ const TraceTimelineWorkbench: React.FC<TraceTimelineWorkbenchProps> = ({
     (target ?? document.querySelector<HTMLElement>('.trace-evidence-graph'))?.focus();
     pendingEvidenceFocus.current = undefined;
   }, [clientSnapshot.evidenceGraph]);
+
+  useEffect(() => subscribeToSelectedEventChanges(store, selectedEventId => {
+    evidenceSelectionEventId.current = selectedEventId;
+    detailRevision.current += 1;
+    evidenceRevision.current += 1;
+    setDetailOwnerEventId(null);
+    setEvidenceOwnerEventId(null);
+  }), [store]);
+
+  useLayoutEffect(() => {
+    detailRevision.current += 1;
+    evidenceRevision.current += 1;
+    evidenceSelectionEventId.current = store.getSnapshot().selectedEventId;
+    setDetailOwnerEventId(null);
+    setEvidenceOwnerEventId(null);
+    setDetailsInvalidated(false);
+    setDrawerOpen(false);
+  }, [client, session.sessionId, session.sessionRevision, store]);
+
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return;
+    const mediaQuery = window.matchMedia('(max-width: 1024px)');
+    const update = () => setNarrowDetail(mediaQuery.matches);
+    update();
+    mediaQuery.addEventListener?.('change', update);
+    return () => mediaQuery.removeEventListener?.('change', update);
+  }, []);
+
+  useEffect(() => {
+    if (!drawerWasOpen.current && drawerOpen) {
+      window.setTimeout(() => analysisDrawerRef.current?.focus(), 0);
+    }
+    drawerWasOpen.current = drawerOpen;
+  }, [drawerOpen]);
 
   useEffect(() => {
     let disposed = false;
@@ -301,22 +363,70 @@ const TraceTimelineWorkbench: React.FC<TraceTimelineWorkbenchProps> = ({
       event.sourceEventId,
     ] as const)),
   ), [visiblePluginOverlays]);
-  const events = useMemo(() => [
-    ...(clientSnapshot.viewport?.events ?? []),
-    ...visiblePluginOverlays.flatMap(overlay => overlay.events.map(event => ({
-      id: event.eventId,
-      trackId: event.trackId,
-      startUs: event.startUs,
-      durationUs: event.durationUs,
-      depth: 0,
-      category: event.category,
-      name: event.name,
-      ...(event.status ? { status: event.status } : {}),
-    }))),
-  ], [clientSnapshot.viewport?.events, visiblePluginOverlays]);
+  const viewportEvents = useMemo(
+    () => clientSnapshot.viewport?.events ?? [],
+    [clientSnapshot.viewport?.events],
+  );
+  const displayedRange = clientSnapshot.viewport?.range ?? interaction.viewport;
+  const pluginEvents = useMemo(
+    () => visiblePluginOverlays.flatMap(overlay => (
+      overlay.range.startUs === displayedRange.startUs
+      && overlay.range.endUs === displayedRange.endUs
+        ? overlay.events.map(event => ({
+            id: event.eventId,
+            trackId: event.trackId,
+            startUs: event.startUs,
+            durationUs: event.durationUs,
+            depth: 0,
+            category: event.category,
+            name: event.name,
+            ...(event.status ? { status: event.status } : {}),
+          }))
+        : []
+    )),
+    [displayedRange.endUs, displayedRange.startUs, visiblePluginOverlays],
+  );
+  const events = useMemo(
+    () => [...viewportEvents, ...pluginEvents],
+    [pluginEvents, viewportEvents],
+  );
+  const rangeEvents = useMemo(
+    () => events.filter(event => timelineEventOverlapsRange(event, displayedRange)),
+    [displayedRange, events],
+  );
+  const activeTrackIds = useMemo(
+    () => new Set<string>(availableTracks
+      .filter(track => (
+        !interaction.collapsedTrackIds.includes(track.id)
+        && !interaction.hiddenTrackIds.includes(track.id)
+      ))
+      .map(track => track.id)),
+    [
+      availableTracks,
+      interaction.collapsedTrackIds,
+      interaction.hiddenTrackIds,
+    ],
+  );
+  const displayedEvents = useMemo(
+    () => rangeEvents.filter(event => activeTrackIds.has(event.trackId)),
+    [activeTrackIds, rangeEvents],
+  );
+  const displayedPluginEventCount = useMemo(
+    () => pluginEvents.filter(
+      event => (
+        activeTrackIds.has(event.trackId)
+        && timelineEventOverlapsRange(event, displayedRange)
+      ),
+    ).length,
+    [activeTrackIds, displayedRange, pluginEvents],
+  );
   const viewportQueueStats = client.getQueueStats();
-  const stableEvent = events.find(event => event.id === interaction.selectedEventId);
-  const hoveredEvent = events.find(event => event.id === interaction.hoveredEventId);
+  const stableEvent = displayedEvents.find(
+    event => event.id === interaction.selectedEventId,
+  );
+  const hoveredEvent = displayedEvents.find(
+    event => event.id === interaction.hoveredEventId,
+  );
   const pageState = closing
     ? 'releasing'
     : clientSnapshot.status === 'failed'
@@ -325,7 +435,7 @@ const TraceTimelineWorkbench: React.FC<TraceTimelineWorkbenchProps> = ({
         ? 'released'
         : viewportError || clientSnapshot.queryErrors.viewport || clientSnapshot.lastError
           ? 'query-error'
-          : clientSnapshot.viewport && events.length === 0
+          : clientSnapshot.viewport && rangeEvents.length === 0
             ? 'empty-range'
             : session.state === 'degraded'
               ? 'degraded'
@@ -350,11 +460,23 @@ const TraceTimelineWorkbench: React.FC<TraceTimelineWorkbenchProps> = ({
     );
   }
 
-  const openDetail = async (eventId: string) => {
+  const openDetail = async (
+    sourceEventId: string,
+    selectedEventId = sourceEventId,
+  ) => {
+    if (closing || detailsInvalidated) return;
+    const revision = ++detailRevision.current;
+    evidenceRevision.current += 1;
+    setDetailOwnerEventId(null);
+    setEvidenceOwnerEventId(null);
     setDetailError('');
     try {
-      const response = await client.queryEventDetail(eventId);
-      if (response.type === 'event-detail-result') {
+      const response = await client.queryEventDetail(sourceEventId);
+      if (revision !== detailRevision.current) return;
+      if (
+        response?.type === 'event-detail-result'
+        && response.detail.id === sourceEventId
+      ) {
         store.saveHistory({
           drawerOpen,
           scrollTop: mainRef.current?.scrollTop ?? 0,
@@ -364,20 +486,25 @@ const TraceTimelineWorkbench: React.FC<TraceTimelineWorkbenchProps> = ({
             ? document.activeElement
             : null,
         );
-        store.selectEvent(eventId);
+        store.selectEvent(selectedEventId);
+        setDetailOwnerEventId(selectedEventId);
         setDrawerOpen(true);
-      } else if (response.type === 'structured-error') {
+      } else if (response?.type === 'structured-error') {
         setDetailError('事件详情查询失败，Timeline 当前范围保持不变。');
       }
     } catch {
-      setDetailError('事件详情查询失败，Timeline 当前范围保持不变。');
+      if (revision === detailRevision.current) {
+        setDetailError('事件详情查询失败，Timeline 当前范围保持不变。');
+      }
     }
   };
   const openTimelineDetail = (eventId: string) => openDetail(
     pluginSourceEventIds.get(eventId) ?? eventId,
+    eventId,
   );
 
   const navigateDiagnosis = async (diagnosis: TraceDiagnosis) => {
+    if (closing || detailsInvalidated) return;
     const eventId = diagnosis.evidenceIds
       .map(timelineIdFromEvidence)
       .find((value): value is string => value !== undefined);
@@ -388,10 +515,15 @@ const TraceTimelineWorkbench: React.FC<TraceTimelineWorkbenchProps> = ({
     const focus = document.activeElement instanceof HTMLElement
       ? document.activeElement
       : null;
+    const revision = ++detailRevision.current;
+    evidenceRevision.current += 1;
+    setDetailOwnerEventId(null);
+    setEvidenceOwnerEventId(null);
     setDetailError('');
     try {
       const response = await client.queryEventDetail(eventId);
-      if (response.type !== 'event-detail-result') {
+      if (revision !== detailRevision.current) return;
+      if (response?.type !== 'event-detail-result' || response.detail.id !== eventId) {
         setDetailError('诊断关联事件当前不可用。请返回报告证据页复核。');
         return;
       }
@@ -403,16 +535,25 @@ const TraceTimelineWorkbench: React.FC<TraceTimelineWorkbenchProps> = ({
         scrollTop: mainRef.current?.scrollTop ?? 0,
       });
       store.setCursor(response.detail.startUs);
+      setDetailOwnerEventId(eventId);
       returnFocus.current.push(focus);
       setDrawerOpen(true);
     } catch {
-      setDetailError('诊断跳转失败，已保留当前视口。');
+      if (revision === detailRevision.current) {
+        setDetailError('诊断跳转失败，已保留当前视口。');
+      }
     }
   };
 
   const restorePrevious = () => {
+    detailRevision.current += 1;
+    evidenceRevision.current += 1;
+    setDetailOwnerEventId(null);
+    setEvidenceOwnerEventId(null);
     const previous = store.restorePrevious();
     if (!previous) return;
+    setDetailError('');
+    setEvidenceError('');
     setDrawerOpen(previous.drawerOpen);
     const focus = returnFocus.current.pop();
     if (focus && !(focus instanceof HTMLElement)) {
@@ -420,30 +561,69 @@ const TraceTimelineWorkbench: React.FC<TraceTimelineWorkbenchProps> = ({
     }
     requestAnimationFrame(() => {
       if (mainRef.current) mainRef.current.scrollTop = previous.scrollTop;
-      if (focus instanceof HTMLElement) {
-        focus.focus();
+      const target = focus instanceof HTMLElement && focus.isConnected ? focus : mainRef.current;
+      target?.focus({ preventScroll: true });
+    });
+  };
+
+  const closeDetail = () => {
+    detailRevision.current += 1;
+    evidenceRevision.current += 1;
+    setDetailOwnerEventId(null);
+    setEvidenceOwnerEventId(null);
+    let oldestPrevious: ReturnType<TimelineInteractionStore['restorePrevious']> = undefined;
+    while (store.hasHistory()) {
+      oldestPrevious = store.restorePrevious();
+    }
+    setDetailError('');
+    setEvidenceError('');
+    setDrawerOpen(false);
+    if (!oldestPrevious) store.selectEvent(undefined);
+    const focus = returnFocus.current.find(item => item instanceof HTMLElement);
+    returnFocus.current = [];
+    requestAnimationFrame(() => {
+      if (oldestPrevious && mainRef.current) {
+        mainRef.current.scrollTop = oldestPrevious.scrollTop;
       }
+      const target = focus instanceof HTMLElement && focus.isConnected ? focus : mainRef.current;
+      target?.focus({ preventScroll: true });
     });
   };
 
   const queryEvidence = async () => {
-    const evidenceId = clientSnapshot.eventDetail?.detail.evidenceIds[0];
+    const eventId = interaction.selectedEventId;
+    const eventDetail = clientSnapshot.eventDetail?.detail;
+    const evidenceId = detailOwnerEventId === eventId
+      ? eventDetail?.evidenceIds[0]
+      : undefined;
     if (!evidenceId) {
       setEvidenceError('当前事件没有可公开查询的原始证据引用。');
       return;
     }
+    const revision = ++evidenceRevision.current;
     setEvidenceError('');
     try {
       const response = await client.queryEvidence(evidenceId);
-      if (response.type === 'structured-error') {
+      if (revision !== evidenceRevision.current) return;
+      if (response?.type === 'structured-error') {
         setEvidenceError('原始证据详情查询失败，事件详情仍可使用。');
+      } else if (response?.type === 'evidence-result') {
+        setEvidenceOwnerEventId(eventId ?? null);
       }
     } catch {
-      setEvidenceError('原始证据详情查询失败，事件详情仍可使用。');
+      if (revision === evidenceRevision.current) {
+        setEvidenceError('原始证据详情查询失败，事件详情仍可使用。');
+      }
     }
   };
 
   const close = async () => {
+    detailRevision.current += 1;
+    evidenceRevision.current += 1;
+    setDetailOwnerEventId(null);
+    setEvidenceOwnerEventId(null);
+    setDetailsInvalidated(true);
+    setDrawerOpen(false);
     setClosing(true);
     try {
       await client.close();
@@ -540,7 +720,7 @@ const TraceTimelineWorkbench: React.FC<TraceTimelineWorkbenchProps> = ({
           )}
         </aside>
 
-        <main className="trace-timeline-main" ref={mainRef}>
+        <main className={`trace-timeline-main${drawerOpen || interaction.selection || expertAnalysisEnabled ? ' has-analysis-detail' : ''}`} ref={mainRef} tabIndex={-1} aria-label="Trace Timeline 工作区">
           {session.missingCapabilities.length > 0 && (
             <section className="trace-workbench-limitations" aria-labelledby="trace-missing-capabilities">
               <h3 id="trace-missing-capabilities">能力缺失</h3>
@@ -655,7 +835,7 @@ const TraceTimelineWorkbench: React.FC<TraceTimelineWorkbenchProps> = ({
                 </div>
               ) : null}
               {/* Preserve query drafts and installed track ownership across topic switches.
-                  Only explicitly installed tracks continue updating the visible timeline. */}
+                  Installed tracks follow the last stable Worker viewport. */}
               {queryOpened && (
                 <div hidden={!advancedOpen || advancedTopic !== 'query'}>
                   <CustomQueryPanel
@@ -670,7 +850,7 @@ const TraceTimelineWorkbench: React.FC<TraceTimelineWorkbenchProps> = ({
                 <div hidden={!advancedOpen || advancedTopic !== 'plugin'}>
                   <TrackPluginPanel
                     client={client}
-                    range={advancedRange}
+                    range={displayedRange}
                     onOverlaysChange={setPluginOverlays}
                   />
                 </div>
@@ -680,10 +860,10 @@ const TraceTimelineWorkbench: React.FC<TraceTimelineWorkbenchProps> = ({
 
           <div id="trace-timeline-canvas-region">
             <TimelineCanvas
-              events={events}
+              events={displayedEvents}
               store={store}
               tracks={availableTracks}
-              displayedViewport={clientSnapshot.viewport?.range}
+              displayedViewport={displayedRange}
               onOpenDetail={openTimelineDetail}
               onEscape={() => {
                 if (store.hasHistory()) restorePrevious();
@@ -697,8 +877,14 @@ const TraceTimelineWorkbench: React.FC<TraceTimelineWorkbenchProps> = ({
 
           {clientSnapshot.viewport && (
             <p className="trace-result-note" role="status">
-              已选择范围内返回 {events.length} 个事件，共匹配
+              当前稳定范围内返回 {viewportEvents.length} 个事件，共匹配
               {' '}{clientSnapshot.viewport.truncation.totalMatched} 个。
+              {displayedPluginEventCount > 0
+                ? ` 当前稳定画面另含 ${displayedPluginEventCount} 个临时轨道投影。`
+                : ''}
+              {' '}稳定范围：
+              {(displayedRange.startUs / 1_000).toFixed(2)}–
+              {(displayedRange.endUs / 1_000).toFixed(2)} ms。
               {clientSnapshot.viewport.lod
                 ? ` ${clientSnapshot.viewport.lod.explanation}`
                 : ''}
@@ -742,25 +928,61 @@ const TraceTimelineWorkbench: React.FC<TraceTimelineWorkbenchProps> = ({
           )}
 
           <section
+            ref={analysisDrawerRef}
             id="trace-analysis-drawer"
-            className="trace-analysis-drawer"
+            className={`trace-analysis-drawer ${drawerOpen ? 'is-open' : ''}`}
             aria-labelledby="trace-analysis-drawer-heading"
             aria-hidden={!expertAnalysisEnabled && !drawerOpen && !interaction.selection}
             hidden={!expertAnalysisEnabled && !drawerOpen && !interaction.selection}
+            role={drawerOpen && narrowDetail ? 'dialog' : undefined}
+            aria-modal={drawerOpen && narrowDetail ? true : undefined}
+            tabIndex={drawerOpen ? -1 : undefined}
+            onKeyDown={event => {
+              if (!drawerOpen) return;
+              if (event.key === 'Tab' && narrowDetail) {
+                const focusable = [...event.currentTarget.querySelectorAll<HTMLElement>(
+                  'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+                )].filter(element => !element.closest('[hidden]'));
+                const first = focusable[0];
+                const last = focusable[focusable.length - 1];
+                if (event.shiftKey && (document.activeElement === first || document.activeElement === event.currentTarget)) {
+                  event.preventDefault();
+                  last?.focus();
+                } else if (!event.shiftKey && document.activeElement === last) {
+                  event.preventDefault();
+                  first?.focus();
+                }
+                return;
+              }
+              if (event.key !== 'Escape' || event.defaultPrevented) return;
+              event.preventDefault();
+              event.stopPropagation();
+              if (store.hasHistory()) restorePrevious();
+              else closeDetail();
+            }}
           >
             <div>
               <h3 id="trace-analysis-drawer-heading">分析详情</h3>
-              {store.hasHistory() && (
-                <button type="button" onClick={restorePrevious}>返回先前视口</button>
-              )}
+              <span className="trace-analysis-drawer-actions">
+                {store.hasHistory() && (
+                  <button type="button" onClick={restorePrevious}>返回先前视口</button>
+                )}
+                {drawerOpen && (
+                  <button type="button" onClick={closeDetail}>关闭分析详情</button>
+                )}
+              </span>
             </div>
-            {clientSnapshot.eventDetail ? (
+            {!detailsInvalidated
+              && drawerOpen
+              && clientSnapshot.eventDetail
+              && detailOwnerEventId === interaction.selectedEventId ? (
               <>
                 <p>
                   事件详情 · {clientSnapshot.eventDetail.detail.name}
                   {' · '}{clientSnapshot.eventDetail.detail.category}
                 </p>
                 <dl>
+                  <div><dt>事件 ID</dt><dd>{clientSnapshot.eventDetail.detail.id}</dd></div>
                   <div><dt>开始</dt><dd>{clientSnapshot.eventDetail.detail.startUs} μs</dd></div>
                   <div><dt>持续</dt><dd>{clientSnapshot.eventDetail.detail.durationUs} μs</dd></div>
                   <div><dt>轨道</dt><dd>{clientSnapshot.eventDetail.detail.trackId}</dd></div>
@@ -830,12 +1052,25 @@ const TraceTimelineWorkbench: React.FC<TraceTimelineWorkbenchProps> = ({
                 </p>
               </section>
             )}
-            {clientSnapshot.evidence && (
-              <p role="status">
-                证据 · {clientSnapshot.evidence.evidence.name
-                  ?? clientSnapshot.evidence.evidence.evidenceId}
-              </p>
-            )}
+            {!detailsInvalidated
+              && drawerOpen
+              && clientSnapshot.evidence
+              && evidenceOwnerEventId === interaction.selectedEventId ? (
+              <section aria-label="Trace 原证据定位">
+                <p role="status">
+                  证据 · {clientSnapshot.evidence.evidence.name
+                    ?? clientSnapshot.evidence.evidence.evidenceId}
+                </p>
+                <dl>
+                  <div><dt>Evidence ID</dt><dd>{clientSnapshot.evidence.evidence.evidenceId}</dd></div>
+                  <div><dt>类别 / 阶段</dt><dd>{clientSnapshot.evidence.evidence.category ?? '未记录'} / {clientSnapshot.evidence.evidence.phase ?? '未记录'}</dd></div>
+                  <div><dt>原时间戳</dt><dd>{clientSnapshot.evidence.evidence.timestampUs === undefined ? '未记录' : `${clientSnapshot.evidence.evidence.timestampUs} μs`}</dd></div>
+                  <div><dt>原持续时间</dt><dd>{clientSnapshot.evidence.evidence.durationUs === undefined ? '未记录' : `${clientSnapshot.evidence.evidence.durationUs} μs`}</dd></div>
+                  <div><dt>进程 / 线程</dt><dd>{clientSnapshot.evidence.evidence.processId ?? '未记录'} / {clientSnapshot.evidence.evidence.threadId ?? '未记录'}</dd></div>
+                </dl>
+                <p className="trace-result-note">同一 Worker 会话返回的白名单定位字段；不包含 args、源码或完整原事件。</p>
+              </section>
+            ) : null}
             {detailError && <p className="trace-export-error" role="alert">{detailError}</p>}
             {selectionError && <p className="trace-export-error" role="alert">{selectionError}</p>}
             {evidenceError && <p className="trace-export-error" role="alert">{evidenceError}</p>}
@@ -876,8 +1111,11 @@ const TraceTimelineWorkbench: React.FC<TraceTimelineWorkbenchProps> = ({
           <section className="trace-timeline-narrow-list" aria-labelledby="trace-narrow-list-heading">
             <h3 id="trace-narrow-list-heading">窄屏事件列表</h3>
             <p>当前宽度不足以可靠展示完整 Canvas，以下为当前范围的受控事件列表。</p>
+            {displayedEvents.length === 0 && rangeEvents.length > 0 && (
+              <p role="status">当前范围存在事件，但相关轨道已隐藏或折叠。</p>
+            )}
             <ol>
-              {events.slice(0, 100).map(event => (
+              {displayedEvents.slice(0, 100).map(event => (
                 <li key={event.id}>
                   <button type="button" onClick={() => openTimelineDetail(event.id)}>
                     {event.name} · {(event.startUs / 1_000).toFixed(2)} ms
@@ -885,6 +1123,12 @@ const TraceTimelineWorkbench: React.FC<TraceTimelineWorkbenchProps> = ({
                 </li>
               ))}
             </ol>
+            {displayedEvents.length > 100 && (
+              <p>
+                当前列表显示 100 / {displayedEvents.length} 个事件；
+                请缩小时间范围继续检查。
+              </p>
+            )}
           </section>
         </main>
       </div>

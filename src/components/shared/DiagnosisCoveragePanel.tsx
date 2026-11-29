@@ -12,7 +12,7 @@ const metricStyle: React.CSSProperties = {
   border: '1px solid rgba(148,163,184,0.22)',
   borderRadius: 14,
   padding: 12,
-  background: 'linear-gradient(180deg, rgba(255,255,255,0.78), rgba(248,250,252,0.62))',
+  background: 'var(--bg-surface)',
 };
 
 const DiagnosisCoveragePanel: React.FC<DiagnosisCoveragePanelProps> = ({ coverage: data, onOpenUnexplained }) => {
@@ -24,8 +24,8 @@ const DiagnosisCoveragePanel: React.FC<DiagnosisCoveragePanelProps> = ({ coverag
   return (
     <Card
       size="small"
-      title={<span style={{ fontWeight: 850 }}>覆盖率</span>}
-      style={{ borderRadius: 16, borderColor: 'rgba(148,163,184,0.22)', background: 'rgba(255,255,255,0.72)' }}
+      title={<span style={{ fontWeight: 600 }}>已确认异常对象的解释覆盖率</span>}
+      style={{ borderRadius: 12, borderColor: 'var(--border-color)', background: 'var(--bg-elevated)' }}
       styles={{ body: { padding: 14 } }}
     >
       <div style={{ display: 'grid', gridTemplateColumns: 'minmax(140px, 0.8fr) minmax(0, 1.2fr)', gap: 14, alignItems: 'center' }}>
@@ -33,8 +33,8 @@ const DiagnosisCoveragePanel: React.FC<DiagnosisCoveragePanelProps> = ({ coverag
           type="circle"
           percent={percent}
           size={92}
-          strokeColor={percent >= 80 ? '#16a34a' : percent >= 50 ? '#f59e0b' : '#ef4444'}
-          format={() => hasCoverage ? `${percent}%` : '无可用数据'}
+          strokeColor={data.denominatorMayBeIncomplete ? 'var(--text-secondary)' : 'var(--color-primary)'}
+          format={() => hasCoverage ? `${percent}%` : '无法计算'}
         />
         <div style={{ display: 'grid', gap: 8 }}>
           <div style={metricStyle}>
@@ -61,6 +61,13 @@ const DiagnosisCoveragePanel: React.FC<DiagnosisCoveragePanelProps> = ({ coverag
           </button>
         </div>
       </div>
+      <p style={{ color: 'var(--text-secondary)', fontSize: 12, lineHeight: 1.7 }}>
+        分母为已确认的 {data.totalAbnormalObjects} 个异常对象；已解释 {data.explained} 个。
+        比例包含已解释与部分解释的对象。
+        {data.denominatorMayBeIncomplete
+          ? ' 原始文件分母或扫描范围有限，此比例仅描述已确认子集，不代表全文件覆盖。'
+          : ' 此比例描述异常对象解释程度，不是原始记录解析率，也不代表网络正常。'}
+      </p>
       <div style={{ marginTop: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
         {data.denominatorMayBeIncomplete && <Tag color="orange">分母可能不完整</Tag>}
         {data.reasons.slice(0, 2).map(item => <Tag key={item.reason}>{item.reason}</Tag>)}

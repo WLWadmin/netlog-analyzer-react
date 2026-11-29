@@ -35,6 +35,8 @@ export interface DiagnosisObservation {
   requiresMoreEvidence: boolean;
   primary: boolean;
   explanationState: 'explained' | 'partial' | 'unexplained';
+  domainFailureTotals?: { count: number; sources: NonNullable<FailedDomain['failureSources']> };
+  connectionFailureCode?: number;
 }
 
 function safeUrlParts(url: string): { domain?: string; safePath?: string } {
@@ -181,6 +183,7 @@ function buildFailedDomainObservation(domain: FailedDomain): DiagnosisObservatio
     source: 'netlog',
     category,
     subject: { domain: domain.domain },
+    domainFailureTotals: domain.failureSources ? { count: domain.count, sources: domain.failureSources } : undefined,
     timeRange: Number.isFinite(domain.firstTime) && Number.isFinite(domain.lastTime)
       ? { startMs: domain.firstTime, endMs: domain.lastTime, clock: 'relative' }
       : undefined,
@@ -240,6 +243,7 @@ export function buildNetlogObservations(result: AnalysisResult, options?: { data
       source: 'netlog',
       category,
       subject: { domain: parts.domain, safePath: parts.safePath, sourceId: failure.requestId },
+      connectionFailureCode: failure.error,
       timeRange: Number.isFinite(failure.time) ? { startMs: failure.time, endMs: failure.time, clock: 'relative' } : undefined,
       severity: 'critical',
       evidenceLevel: 'confirmed-observation',

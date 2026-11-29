@@ -27,7 +27,7 @@ export const HAR_DIAG_THRESHOLDS = {
   largeResource: 1024 * 1024,
   /** Cookie 体积过大阈值（bytes） */
   cookieLarge: 2000,
-  /** Server-Timing 总耗时慢阈值（ms） */
+  /** Server-Timing 单项自报指标提示阈值（ms） */
   serverTimingSlow: 500,
 } as const;
 

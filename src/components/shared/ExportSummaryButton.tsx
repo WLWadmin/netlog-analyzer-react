@@ -18,6 +18,8 @@ const ExportSummaryButton: React.FC<ExportSummaryButtonProps> = ({ summary }) =>
           filename: `network-diagnosis-report-${new Date().toISOString().slice(0, 10)}.md`,
           mime: 'text/markdown;charset=utf-8',
           text: generateMaskedReport(summary.cards),
+          formatLabel: 'Markdown',
+          scopeLabel: '当前诊断摘要：脱敏协作报告',
         });
       }}>生成协作摘要</Button>
       {exportPreview}

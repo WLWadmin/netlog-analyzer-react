@@ -11,6 +11,7 @@ import type {
   ProxyInfo,
   SslIssue,
 } from './parser';
+import { isRequestFailureNetError, readRequestNetError } from './requestNetError';
 
 export function buildConnectionFailureIssue(
   failure: AnalysisResult['connectionFailures'][number],
@@ -49,13 +50,13 @@ export function buildNetworkErrorIssues(
 ): DiagnosisIssue[] {
   const issues: DiagnosisIssue[] = [];
   for (const [rawCode, count] of Object.entries(errorSources)) {
-    const code = Number.parseInt(rawCode, 10);
-    if (code !== 0) {
+    const code = readRequestNetError(rawCode);
+    if (code !== undefined && isRequestFailureNetError(code) && Number.isSafeInteger(count) && count > 0) {
       issues.push({
         severity: 'error' as const,
         category: '网络错误',
-        message: `${getNetErrorDescription(code)} (出现 ${count} 次)`,
-        detail: `错误码: ${rawCode}`,
+        message: `${getNetErrorDescription(code)} (错误事件 ${count} 次)`,
+        detail: `错误码: ${rawCode}\n这是事件计数，可能包含重试或中间失败；请求最终结果须复核 REQUEST_ALIVE END。`,
         time: 0,
       });
     }
@@ -128,10 +129,10 @@ export function buildProxySummary(
   }
   if (proxyEventCount > 0) {
     return {
-      severity: 'ok',
+      severity: 'info',
       category: '代理',
-      message: '未检测到代理配置',
-      detail: '所有请求均为直连模式，未经过代理服务器。',
+      message: '代理配置证据不足',
+      detail: '采集到代理相关事件，但未提取到有效配置；这不能证明所有请求均为直连。',
       time: firstProxyEventTime,
     };
   }
@@ -140,10 +141,10 @@ export function buildProxySummary(
 
 export function buildCleanAssessmentIssue(): DiagnosisIssue {
   return {
-    severity: 'ok',
+    severity: 'info',
     category: '总体评估',
     message: '未检测到明显网络问题',
-    detail: '所有请求均正常完成，无错误或异常延迟。',
+    detail: '当前规则未生成明显故障线索；这不证明所有请求成功、网络正常或故障已经恢复，请结合采集质量与请求终态复核。',
     time: 0,
   };
 }

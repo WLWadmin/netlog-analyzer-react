@@ -28,12 +28,14 @@ describe('TimelineInteractionStore', () => {
     store.setSelection({ startUs: 200, endUs: 400 });
     store.selectEvent('event-before');
     store.highlightEntity('entity-before');
+    store.setCursor(250);
 
     store.navigateTo({
       viewport: { startUs: 500, endUs: 700 },
       selectedEventId: 'event-target',
     });
     store.highlightEntity('entity-target');
+    store.setCursor(600);
     expect(store.getSnapshot()).toMatchObject({
       viewport: { startUs: 500, endUs: 700 },
       selectedEventId: 'event-target',
@@ -46,6 +48,7 @@ describe('TimelineInteractionStore', () => {
     expect(store.getSnapshot()).toMatchObject({
       viewport: { startUs: 0, endUs: 1_000 },
       selection: { startUs: 200, endUs: 400 },
+      cursorUs: 250,
       selectedEventId: 'event-before',
       highlightedEntityId: 'entity-before',
     });

@@ -27,6 +27,30 @@ const index: CompactEventIndex = {
 };
 
 describe('queryNetlogEvents', () => {
+  it('locates the original event ordinal despite conflicting source/time filters', () => {
+    expect(queryNetlogEvents(index, { analysisId: 'A', eventId: 2, sourceId: 1, startTime: 100, page: 9 })).toMatchObject({
+      page: 1, total: 1, rows: [{ eventId: 2, sourceId: 2 }],
+    });
+    expect(queryNetlogEvents(index, { analysisId: 'B', eventId: 999 }).rows).toEqual([]);
+  });
+
+  it('keeps limited zero hits partial and unknown denominators explicit', async () => {
+    const file: NetlogIndexableFile = { name: 'same.json', size: 44, stream: () => new Blob([]).stream(),
+      slice: () => ({ text: async () => '{}' } as Blob) };
+    const result = await queryNetlogEventsWithRawSearch(file, index, {
+      analysisId: 'A', searchText: 'missing', rawSearchScanLimit: 1,
+    });
+    expect(result).toMatchObject({ state: 'partial', total: 0, scanned: 1, hasMoreMatchesUnknown: true });
+  });
+
+  it('cancels after the active Blob read settles, before starting another', async () => {
+    const controller = new AbortController();
+    const read = jest.fn(async () => { controller.abort(); return '{}'; });
+    const file: NetlogIndexableFile = { name: 'same.json', size: 44, stream: () => new Blob([]).stream(),
+      slice: () => Object.assign(new Blob(['{}']), { text: read }) };
+    await expect(queryNetlogEventsWithRawSearch(file, index, { analysisId: 'A', searchText: 'missing' }, controller.signal)).rejects.toThrow('cancelled');
+    expect(read).toHaveBeenCalledTimes(1);
+  });
   it('二级索引与无索引查询结果等价', () => {
     const indexed: CompactEventIndex = { ...index };
     buildNetlogSecondaryIndexes(indexed);

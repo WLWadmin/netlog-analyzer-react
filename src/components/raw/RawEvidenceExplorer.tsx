@@ -24,6 +24,7 @@ import {
   searchRawEvidence,
 } from './rawEvidenceGateway';
 import { useNavigation } from '../../contexts/NavigationContext';
+import { getFileIdentity, sameFileIdentity } from '../../contexts/fileIdentity';
 import {
   RAW_EVIDENCE_VALUE_PREVIEW_MAX_CHARS,
   SEARCH_DEBOUNCE_MS,
@@ -38,11 +39,20 @@ interface RawEvidenceExplorerProps {
    * 有该值时，搜索必须走 `rawDataId`（避免 structured clone 大 JSON）
    */
   rawDataId?: string;
+  result?: object;
   /** 文件名 */
   fileName?: string;
+  /** 当前原始证据所属的数据源，防止同名 tab 跨来源消费 */
+  sourceType: 'har' | 'netlog';
 }
 
-const RawEvidenceExplorer: React.FC<RawEvidenceExplorerProps> = ({ rawData, rawDataId, fileName }) => {
+const RawEvidenceExplorer: React.FC<RawEvidenceExplorerProps> = ({
+  rawData,
+  rawDataId,
+  fileName,
+  sourceType,
+  result,
+}) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<JsonPathMatch[]>([]);
   const [isSearching, setIsSearching] = useState(false);
@@ -55,7 +65,7 @@ const RawEvidenceExplorer: React.FC<RawEvidenceExplorerProps> = ({ rawData, rawD
   const searchTaskIdRef = useRef(0);
   const valueTaskIdRef = useRef(0);
   const pendingSelectPathRef = useRef<string | null>(null);
-  const { intent, consumeIntent } = useNavigation();
+  const { intent, consumeIntent, isFileCurrent, isCurrentRevision, revision } = useNavigation();
 
   useEffect(() => {
     return () => {
@@ -139,14 +149,48 @@ const RawEvidenceExplorer: React.FC<RawEvidenceExplorerProps> = ({ rawData, rawD
 
   // 消费导航意图：支持从诊断卡一键跳到 raw-evidence，并自动执行搜索
   useEffect(() => {
-    if (!intent || intent.tab !== 'raw-evidence') return;
+    if (
+      !intent
+      || !(intent.tab === 'raw-evidence' || (sourceType === 'netlog' && intent.tab === 'raw'))
+      || (intent.fileType && intent.fileType !== sourceType)
+    ) return;
+    const file = result ? getFileIdentity(result) : undefined;
+    if (intent.targetFile && (!file || !sameFileIdentity(intent.targetFile, file))) return;
+    if (sourceType === 'netlog' && intent.scrollTo?.type === 'event') {
+      const fieldPath = intent.filters?.paramField;
+      const eventPath = fieldPath?.match(/^(\$(?:\.(?:events|logEvents))?\[\d+\])/i)?.[1];
+      const taskId = ++valueTaskIdRef.current;
+      setSelectedPath(fieldPath || null);
+      setExpandedValue('读取中...');
+      setPreviewOpen(true);
+      const current = () => taskId === valueTaskIdRef.current
+        && isCurrentRevision(revision) && (!file || isFileCurrent(file));
+      if (!eventPath || !fieldPath || !eventPath.endsWith(`[${intent.scrollTo.id}]`)) {
+        setExpandedValue('原始事件位置已失效，请从当前文件质量报告重新定位。');
+      } else {
+        // Direct lookup avoids searching the accepted-record subset or relying
+        // on a bounded path search to find a quarantined original event.
+        void readValuePreview(eventPath.replace(/^\$\.?/, '')).then(value => {
+          if (!current()) return;
+          setExpandedValue(value === 'undefined'
+            ? '原始事件位置已失效，请从当前文件质量报告重新定位。'
+            : `原始 Event ID：${intent.scrollTo!.id}\n问题字段：${fieldPath}\n\n${value}`);
+        }).catch(() => {
+          if (current()) setExpandedValue('原始文件或字段位置已失效，请重新导入后定位。');
+        });
+      }
+      consumeIntent(intent.id);
+      return;
+    }
     const q = intent.filters?.paramField || intent.filters?.keyword || '';
     if (q) {
       pendingSelectPathRef.current = q;
       handleSearch(q);
     }
-    consumeIntent();
-  }, [intent, consumeIntent, handleSearch]);
+    consumeIntent(intent.id);
+  }, [intent, consumeIntent, handleSearch, sourceType, result, readValuePreview, isFileCurrent, isCurrentRevision, revision]);
+
+  useEffect(() => () => { valueTaskIdRef.current += 1; }, [rawData, rawDataId, result, revision]);
 
   // 如果 intent 传入的是一个精确 fieldPath（如 $.log.entries[0].request.url），且搜索结果包含该 path，则自动选中
   useEffect(() => {
@@ -236,6 +280,7 @@ const RawEvidenceExplorer: React.FC<RawEvidenceExplorerProps> = ({ rawData, rawD
         </div>
         <Input
           size="large"
+          aria-label="搜索原始证据字段或值"
           prefix={<SearchOutlined style={{ color: 'var(--text-muted)' }} />}
           placeholder="搜索字段名或值... (如: net_error, proxy, certificate, source_dependency)"
           value={searchQuery}

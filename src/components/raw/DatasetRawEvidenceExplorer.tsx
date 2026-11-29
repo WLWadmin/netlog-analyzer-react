@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Button, Card, Descriptions, Modal, Space, Table, Tag, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { FileSearchOutlined } from '@ant-design/icons';
@@ -11,15 +11,25 @@ import {
   queryNetlogRawEvidenceEventsInWorker,
 } from '../../workers/workerClient';
 import { formatNetlogWallTime } from '../../utils/netlogTime';
+import { useNavigation } from '../../contexts/NavigationContext';
+import { getFileIdentity } from '../../contexts/fileIdentity';
 
 interface DatasetRawEvidenceExplorerProps {
   analysisId: string;
   fileName?: string;
+  result?: object;
 }
 
 const PAGE_SIZE = 100;
 
-export default function DatasetRawEvidenceExplorer({ analysisId, fileName }: DatasetRawEvidenceExplorerProps) {
+export default function DatasetRawEvidenceExplorer({ analysisId, fileName, result }: DatasetRawEvidenceExplorerProps) {
+  const owner = useMemo(() => result ?? { analysisId }, [analysisId, result]);
+  const fileIdentity = getFileIdentity(owner);
+  const ownerKey = `${fileIdentity.fileKey}:${fileIdentity.fileRevision}`;
+  const { revision, isCurrentRevision, isFileCurrent } = useNavigation();
+  const ownerCurrent = useCallback(() => isCurrentRevision(revision) && isFileCurrent(fileIdentity),
+    [revision, isCurrentRevision, isFileCurrent, fileIdentity]);
+  const detailSeqRef = useRef(0);
   const [structure, setStructure] = useState<NetlogRawEvidenceStructureView>();
   const [eventsPage, setEventsPage] = useState<QueryNetlogEventsResult>();
   const [page, setPage] = useState(1);
@@ -28,6 +38,15 @@ export default function DatasetRawEvidenceExplorer({ analysisId, fileName }: Dat
   const [detailTitle, setDetailTitle] = useState('');
   const [detailText, setDetailText] = useState('');
   const [error, setError] = useState<string>();
+
+  useEffect(() => {
+    setDetailOpen(false);
+    setDetailTitle('');
+    setDetailText('');
+    // Metadata and events share one generation, including file/session changes
+    // and unmount even when no newer detail request has been made.
+    return () => { detailSeqRef.current += 1; };
+  }, [analysisId, ownerKey, revision]);
 
   useEffect(() => {
     let cancelled = false;
@@ -58,34 +77,34 @@ export default function DatasetRawEvidenceExplorer({ analysisId, fileName }: Dat
     return () => { cancelled = true; };
   }, [analysisId, page]);
 
-  const openEventDetail = async (row: NetlogEventRow) => {
-    setDetailTitle(`event#${row.eventId} ${row.typeName}`);
+  const openDetail = async (title: string, read: () => Promise<unknown>) => {
+    if (!ownerCurrent()) return;
+    const seq = ++detailSeqRef.current;
+    setDetailTitle(title);
     setDetailText('读取中...');
     setDetailOpen(true);
     try {
-      const detail = await getNetlogEventDetailInWorker({ analysisId, eventId: row.eventId });
-      setDetailText(JSON.stringify(detail, null, 2));
+      const detail = await read();
+      if (ownerCurrent() && seq === detailSeqRef.current) setDetailText(JSON.stringify(detail, null, 2));
     } catch (err) {
-      setDetailText(err instanceof Error ? err.message : String(err));
+      if (ownerCurrent() && seq === detailSeqRef.current) setDetailText(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const openMetadataDetail = async (key: NetlogRawEvidenceMetadataValueView['key']) => {
-    setDetailTitle(`${key} raw JSON`);
-    setDetailText('读取中...');
-    setDetailOpen(true);
-    try {
-      const detail = await getNetlogRawEvidenceMetadataInWorker({ analysisId, key });
-      setDetailText(JSON.stringify(detail, null, 2));
-    } catch (err) {
-      setDetailText(err instanceof Error ? err.message : String(err));
-    }
-  };
+  const openEventDetail = (row: NetlogEventRow) => openDetail(
+    `event#${row.eventId} ${row.typeName}`,
+    () => getNetlogEventDetailInWorker({ analysisId, eventId: row.eventId }),
+  );
+
+  const openMetadataDetail = (key: NetlogRawEvidenceMetadataValueView['key']) => openDetail(
+    `${key} raw JSON`,
+    () => getNetlogRawEvidenceMetadataInWorker({ analysisId, key }),
+  );
 
   const columns: ColumnsType<NetlogEventRow> = [
     { title: 'eventId', dataIndex: 'eventId', width: 90 },
     { title: 'typeName', dataIndex: 'typeName', ellipsis: true },
-    { title: 'source', width: 190, render: (_, row) => <span>{row.sourceTypeName}#{row.sourceId}</span> },
+    { title: 'source', width: 190, render: (_, row) => <span>{row.quarantined ? '未知（隔离事件）' : `${row.sourceTypeName}#${row.sourceId}`}</span> },
     {
       title: 'time',
       dataIndex: 'time',
@@ -205,7 +224,10 @@ export default function DatasetRawEvidenceExplorer({ analysisId, fileName }: Dat
         title={detailTitle}
         width={900}
         footer={null}
-        onCancel={() => setDetailOpen(false)}
+        onCancel={() => {
+          detailSeqRef.current += 1;
+          setDetailOpen(false);
+        }}
       >
         <pre style={{ maxHeight: 560, overflow: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
           {detailText}

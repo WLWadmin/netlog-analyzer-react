@@ -16,7 +16,7 @@ import {
   isTraceWorkerRequest,
   isTraceWorkerResponse,
 } from './traceWorkerProtocolGuards';
-import type { TraceWorkerRequest, TraceWorkerResponse } from './traceWorkerProtocols';
+import type { TraceSourceOperation, TraceWorkerRequest, TraceWorkerResponse } from './traceWorkerProtocols';
 
 const workerScope = globalThis as unknown as DedicatedWorkerGlobalScope;
 
@@ -28,6 +28,16 @@ interface ActiveTraceTask {
 let activeTask: ActiveTraceTask | undefined;
 let adapter: MinimalTraceEngineAdapter | undefined;
 let sessionKernel: WorkbenchSessionKernel | undefined;
+const sourceOperations = new Map<string, {
+  operation: TraceSourceOperation;
+  cancelled: boolean;
+  decide?: (commit: boolean) => void;
+}>();
+
+function matchesOperation(left: TraceSourceOperation, right: TraceSourceOperation): boolean {
+  return left.requestId === right.requestId && left.sourceToken === right.sourceToken
+    && left.sessionId === right.sessionId && left.sessionRevision === right.sessionRevision;
+}
 
 function post(response: TraceWorkerResponse, transfer: Transferable[] = []): void {
   if (!isTraceWorkerResponse(response)) {
@@ -47,6 +57,10 @@ function postWorkbench(taskId: string, response: WorkbenchResponse): void {
 }
 
 function releaseActiveTask(): void {
+  for (const operation of sourceOperations.values()) {
+    operation.cancelled = true;
+    operation.decide?.(false);
+  }
   if (activeTask) activeTask.cancelled = true;
   sessionKernel?.fail();
   adapter?.release();
@@ -232,8 +246,24 @@ async function dispatchWorkbenchSourceFile(
     });
     return;
   }
+  const kernel = sessionKernel;
+  const operation: TraceSourceOperation = {
+    requestId: request.request.requestId, sourceToken: request.request.sourceToken,
+    sessionId: request.request.sessionId, sessionRevision: request.request.sessionRevision,
+  };
+  // Only one heavy parser is admitted by the host; also refuse duplicate dispatch.
+  if (sourceOperations.has(operation.requestId)) return;
+  const active: { operation: TraceSourceOperation; cancelled: boolean; decide?: (commit: boolean) => void } =
+    { operation, cancelled: false };
+  sourceOperations.set(operation.requestId, active);
   try {
-    const response = await sessionKernel.dispatchSourceFile(request.request, request.file);
+    const response = await kernel.dispatchSourceFile(request.request, request.file, () => {
+      if (active.cancelled) return Promise.resolve(false);
+      return new Promise<boolean>(resolve => {
+        active.decide = resolve;
+        post({ type: 'workbench-source-ready', taskId: request.taskId, operation });
+      });
+    });
     postWorkbench(request.taskId, response);
   } catch {
     postWorkbench(request.taskId, {
@@ -248,6 +278,11 @@ async function dispatchWorkbenchSourceFile(
         recoverable: true,
       },
     });
+  } finally {
+    sourceOperations.delete(operation.requestId);
+    // dispatchSourceFile has left its finally: discarded facts/adapters are no
+    // longer owned by B. Cancellation intent is never used as stop evidence.
+    post({ type: 'workbench-source-settled', taskId: request.taskId, operation });
   }
 }
 
@@ -258,6 +293,19 @@ workerScope.addEventListener('message', (event: MessageEvent<unknown>) => {
     if (activeTask?.taskId === request.taskId) releaseActiveTask();
     return;
   }
+  if (request.type === 'commit-workbench-source' || request.type === 'cancel-workbench-source') {
+    if (activeTask?.taskId !== request.taskId) return;
+    const active = sourceOperations.get(request.operation.requestId);
+    if (!active || !matchesOperation(active.operation, request.operation)) return;
+    if (request.type === 'cancel-workbench-source') {
+      active.cancelled = true;
+      sessionKernel?.cancelSourceOperation(request.operation);
+      active.decide?.(false);
+    } else if (!active.cancelled) {
+      active.decide?.(true);
+    }
+    return;
+  }
   if (request.type === 'workbench-request') {
     void dispatchWorkbench(request);
     return;
@@ -266,7 +314,7 @@ workerScope.addEventListener('message', (event: MessageEvent<unknown>) => {
     void dispatchWorkbenchSourceFile(request);
     return;
   }
-  void inspectTrace(request);
+  if (request.type === 'inspect-trace-upload') void inspectTrace(request);
 });
 
 export {};

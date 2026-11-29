@@ -1,94 +1,67 @@
-import React, { useMemo } from 'react';
-import { Collapse } from 'antd';
+import { useEffect, useMemo, useRef } from 'react';
+import { Alert, Button } from 'antd';
 import type { HarAnalysisResult } from '../../harParser';
-import { diagnoseHar } from '../../harDiagnosis';
-import { buildHarIssueClusters, type HarIssueCluster } from '../../diagnosis/shared/harIssueClusters';
-import { buildFinalDiagnosisSummary, buildHarDiagnosisSummary, buildHarObservations, calculateHarDiagnosisCoverage } from '../../diagnosis/shared';
+import { getHarRequestIssue } from '../../diagnosis/shared/harRequestIssue';
+import { manualTargetFromUrl } from '../../diagnosis/shared/manualVerification';
 import { useNavigation } from '../../contexts/NavigationContext';
-import HarSummaryDiagnosis from './HarSummaryDiagnosis';
-import HarIssueClusterList from './HarIssueClusterList';
-import FinalDiagnosisPanel from '../shared/FinalDiagnosisPanel';
+import { getFileIdentity, sameFileIdentity } from '../../contexts/fileIdentity';
+import { useFileViewPosition, useFileViewState } from '../../contexts/useFileViewState';
+import ManualVerificationGuide from '../shared/ManualVerificationGuide';
+import '../shared/FinalDiagnosisFlow.css';
 
-interface HarNoviceDiagnosisOverviewProps {
+interface Props {
   result: HarAnalysisResult;
   onOpenRequests?: () => void;
 }
 
-const HarNoviceDiagnosisOverview: React.FC<HarNoviceDiagnosisOverviewProps> = ({ result, onOpenRequests }) => {
-  const clusters = useMemo(() => buildHarIssueClusters(result.entries), [result.entries]);
-  const observations = useMemo(() => buildHarObservations(result.entries), [result.entries]);
-  const coverage = useMemo(
-    () => calculateHarDiagnosisCoverage(result.entries, observations, Boolean(result.repairInfo?.repaired)),
-    [result.entries, result.repairInfo?.repaired, observations],
+export default function HarNoviceDiagnosisOverview({ result, onOpenRequests }: Props) {
+  const viewRef = useRef<HTMLDivElement>(null);
+  const [control, setControl] = useFileViewState<'paused' | 'stopped' | undefined>(
+    result, 'har-terminal-guide', 'control', undefined,
   );
-  const harDiagnosis = useMemo(() => diagnoseHar(result), [result]);
-  const finalSummary = useMemo(() => buildFinalDiagnosisSummary(buildHarDiagnosisSummary(result, harDiagnosis), 'har'), [result, harDiagnosis]);
-  const { navigateTo } = useNavigation();
+  useFileViewPosition(result, 'har-diagnosis', viewRef);
+  const { navigateTo, intent } = useNavigation();
 
-  const openCluster = (cluster: HarIssueCluster) => {
-    onOpenRequests?.();
-    navigateTo({
-      tab: 'requests',
-      fileType: 'har',
-      source: 'har-novice-diagnosis',
-      reason: cluster.title,
-      filters: { requestIds: cluster.affectedRequestIds, requestId: cluster.representativeRequestIds[0] },
-      highlight: { requestIds: cluster.affectedRequestIds },
-      scrollTo: cluster.representativeRequestIds[0] !== undefined ? { type: 'request', id: cluster.representativeRequestIds[0] } : undefined,
-    });
-  };
+  const problemDomains = useMemo(() => {
+    const domains = new Map<string, number[]>();
+    for (const entry of result.entries) {
+      const hostname = manualTargetFromUrl(entry.url);
+      if (!hostname) continue;
+      const issue = getHarRequestIssue(entry);
+      if (issue.severity !== 'warning' && issue.severity !== 'critical') continue;
+      const requests = domains.get(hostname) ?? [];
+      requests.push(entry.id);
+      domains.set(hostname, requests);
+    }
+    return [...domains.entries()].sort((left, right) => right[1].length - left[1].length);
+  }, [result.entries]);
 
-  const openFinalRequests = (requestIds: number[]) => {
-    onOpenRequests?.();
-    navigateTo({
-      tab: 'requests',
-      fileType: 'har',
-      source: 'har-final-diagnosis',
-      reason: '最终诊断主事件',
-      filters: { requestIds, requestId: requestIds[0] },
-      highlight: { requestIds },
-      scrollTo: requestIds[0] !== undefined ? { type: 'request', id: requestIds[0] } : undefined,
-    });
-  };
+  useEffect(() => {
+    if (intent?.fileType === 'har' && intent.tab === 'requests'
+      && (!intent.targetFile || sameFileIdentity(intent.targetFile, getFileIdentity(result)))) onOpenRequests?.();
+  }, [intent, result, onOpenRequests]);
 
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      <FinalDiagnosisPanel
-        finalSummary={finalSummary}
-        coverage={coverage}
-        hideReferenceConclusions
-        title="网络问题处理"
-        modeLabelOverride="已完成请求检查"
-        expertButtonText="查看详细分析"
-        onShowExpertDetails={() => {
-          const target = document.querySelector('[data-har-expert-diagnosis]');
-          target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }}
-        onOpenHarRequests={openFinalRequests}
-        onOpenUnexplained={requestIds => openFinalRequests(requestIds)}
-      />
-
-      <Collapse
-        ghost
-        data-har-expert-diagnosis
-        items={[
-          {
-            key: 'expert',
-            label: '查看详细分析',
-            children: (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-                <div>
-                  <div style={{ marginBottom: 10, color: 'var(--text-primary)', fontWeight: 700 }}>问题组列表</div>
-                  <HarIssueClusterList clusters={clusters.slice(0, 5)} onOpenCluster={openCluster} />
-                </div>
-                <HarSummaryDiagnosis result={result} />
-              </div>
-            ),
-          },
-        ]}
-      />
+  return <div ref={viewRef} className="novice-troubleshooting-flow">
+    <ManualVerificationGuide owner={result} category="connect" netlogWorkbench disabled={Boolean(control)}
+      defaultTarget={problemDomains[0]?.[0]} onWorse={() => setControl('paused')}
+      targetOptions={problemDomains.map(([hostname, requestIds]) => ({
+        hostname,
+        openRequests: () => navigateTo({
+          tab: 'requests',
+          fileType: 'har',
+          targetFile: getFileIdentity(result),
+          source: 'har-problem-domain',
+          filters: { requestIds, requestId: requestIds[0] },
+          highlight: { requestIds },
+          scrollTo: { type: 'request', id: requestIds[0] },
+        }),
+      }))} />
+    <div className="novice-flow-outcomes">
+      <Button disabled={Boolean(control)} onClick={() => setControl('paused')}>暂停引导</Button>
+      {control === 'paused' && <Button onClick={() => setControl(undefined)}>恢复引导</Button>}
+      <Button danger disabled={control === 'stopped'} onClick={() => setControl('stopped')}>停止引导</Button>
     </div>
-  );
-};
-
-export default HarNoviceDiagnosisOverview;
+    {control && <Alert type="warning" title={control === 'paused' ? '引导已暂停' : '引导已停止'}
+      description="若终端命令还在运行，请在终端按 Ctrl+C 停止。" />}
+  </div>;
+}

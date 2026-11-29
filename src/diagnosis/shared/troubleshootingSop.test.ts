@@ -7,6 +7,8 @@ import {
   createTroubleshootingSession,
   getRelevantRoleTasks,
   recordTroubleshootingOutcome,
+  controlTroubleshootingSession,
+  skipTroubleshootingStep,
 } from './troubleshootingSop';
 
 function card(id: string, category: DiagnosticCard['category']): DiagnosticCard {
@@ -93,6 +95,30 @@ function summary(options?: { userActions?: FinalAction[]; includeProxyIt?: boole
 }
 
 describe('troubleshootingSop', () => {
+  it('WP10 skip/pause/stop preserve evidence and correction never restarts stopped flow', () => {
+    const plan = buildTroubleshootingPlan(summary());
+    const initial = createTroubleshootingSession(plan);
+    const paused = controlTroubleshootingSession(initial, 'paused');
+    expect(recordTroubleshootingOutcome(plan, paused, 'improved')).toBe(paused);
+    expect(skipTroubleshootingStep(plan, paused)).toBe(paused);
+    const skipped = skipTroubleshootingStep(plan, controlTroubleshootingSession(paused, 'resume'));
+    expect(skipped.currentStepIndex).toBe(1);
+    expect(skipped.history[0].outcome).toBe('skipped');
+    expect(skipped.unsupportedDirections).toEqual([]);
+    const stopped = controlTroubleshootingSession(skipped, 'stopped');
+    const corrected = correctLastTroubleshootingOutcome(stopped);
+    expect(corrected.control).toBe('stopped');
+    expect(corrected.history).toHaveLength(0);
+    expect(controlTroubleshootingSession(corrected, 'resume')).toBe(corrected);
+  });
+  it('WP10 stopped sessions can confirm required manual rollback without restarting', () => {
+    const plan = buildTroubleshootingPlan(summary());
+    const result = recordTroubleshootingOutcome(plan, createTroubleshootingSession(plan), 'worse');
+    const next = continueTroubleshootingSession(controlTroubleshootingSession(result, 'stopped'));
+    expect(next.control).toBe('stopped');
+    expect(next.history[0].rollbackConfirmed).toBe(true);
+    expect(next.state).toBe('HANDOFF_READY');
+  });
   it('按来源卡映射问题方向，并且最多展示三个小白操作', () => {
     const plan = buildTroubleshootingPlan(summary());
 

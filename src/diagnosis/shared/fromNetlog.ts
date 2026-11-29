@@ -11,6 +11,7 @@ import type {
   ParsedEvent,
   URLRequest,
 } from '../../parsers/netlog/parser';
+import { getFileIdentity } from '../../contexts/fileIdentity';
 import type { Suggestion } from '../../parsers/netlog/diagnosis';
 import { classifyNetError } from '../../parsers/netlog/errorClassifier';
 import { getNetErrorDescription } from '../../parsers/netlog/constants';
@@ -184,15 +185,14 @@ function compactValue(value: unknown, maxLength = 120): string {
 function sanitizeDiagnosticUrl(value: string): string {
   try {
     const parsed = new URL(value);
-    return `${parsed.origin}${parsed.pathname || '/'}`;
-  } catch {
-    return value.split(/[?#]/, 1)[0];
-  }
+    if (parsed.origin !== 'null') return `${parsed.origin}${parsed.pathname || '/'}`;
+  } catch { /* Malformed destinations can contain credentials or local paths. */ }
+  return 'URL 未能安全解析';
 }
 
 function sanitizeProxyValue(value: string): string {
-  return value.replace(/\b(PROXY|HTTPS?|SOCKS5?)\s+([^;\s]+)/gi, (_match, kind: string, endpoint: string) => {
-    const withoutCredentials = endpoint.includes('@') ? endpoint.slice(endpoint.lastIndexOf('@') + 1) : endpoint;
+  return value.replace(/\b(PROXY|HTTPS?|SOCKS[45]?)\s+([^;\s]+)/gi, (_match, kind: string, endpoint: string) => {
+    const withoutCredentials = endpoint.slice(endpoint.lastIndexOf('@') + 1).split(/[?#]/, 1)[0];
     return `${kind.toUpperCase()} ${withoutCredentials}`;
   });
 }
@@ -640,6 +640,9 @@ function findRelatedRequests(suggestion: Suggestion, result: AnalysisResult): nu
 }
 
 function buildActionsFromSuggestion(suggestion: Suggestion, category: DiagnosticCategory): DiagnosticAction[] {
+  if (category === 'proxy') {
+    return [{ role: 'it', title: '核对代理选择与失败阶段', detail: '按请求和 Source Chain 核对 PAC、代理连接、认证与 CONNECT 事件。' }];
+  }
   const actions: DiagnosticAction[] = [];
 
   if (suggestion.actions && suggestion.actions.length > 0) {
@@ -676,18 +679,6 @@ function buildActionsFromSuggestion(suggestion: Suggestion, category: Diagnostic
           command: 'openssl s_client -connect example.com:443 -servername example.com',
           platform: 'all',
           expectedResult: '应成功建立 TLS 连接',
-        });
-      }
-      break;
-    case 'proxy':
-      if (!actions.some(a => a.title.includes('curl'))) {
-        actions.push({
-          role: 'user',
-          title: '绕过代理测试',
-          detail: '在公司安全策略允许的情况下，使用 curl 绕过代理测试',
-          command: 'curl -v --noproxy \'*\' https://example.com',
-          platform: 'all',
-          expectedResult: '应能正常访问目标地址',
         });
       }
       break;
@@ -774,7 +765,7 @@ export function netlogToCards(
         severity: 'critical',
         confidence: 'high',
         title: `DNS 解析失败 (${dnsErrors.length} 个域名)`,
-        conclusion: `${dnsErrors.length} 个域名出现 DNS 解析失败（ERR_NAME_NOT_RESOLVED / ERR_NAME_RESOLUTION_FAILED），所有相关请求均无法完成`,
+        conclusion: `${dnsErrors.length} 个域名记录到 DNS 解析错误；可能包含中间尝试或重试，相关请求是否最终失败须复核 REQUEST_ALIVE END`,
         scope: {
           type: dnsErrors.length > 1 ? 'multi-domain' : 'single-domain',
           summary: `${dnsErrors.length} 个失败域名，失败事件次数不能代替受影响请求数`,
@@ -800,9 +791,11 @@ export function netlogToCards(
             detail: '确认企业 DNS 服务器是否正常工作，检查 DHCP 分配的 DNS 地址',
           },
         ],
-        limitations: result.dnsServers.length === 0
-          ? ['当前 NetLog 未包含 DNS 配置数据，无法判断使用的 DNS 服务器地址']
-          : undefined,
+        limitations: [
+          '域名错误汇总不能证明所有相关请求最终失败，也不能证明故障仍在持续或已经恢复。',
+          ...(result.dnsServers.length === 0
+            ? ['当前 NetLog 未包含 DNS 配置数据，无法判断使用的 DNS 服务器地址'] : []),
+        ],
       });
     }
   }
@@ -994,6 +987,7 @@ export function netlogToCards(
   recordTiming(debugTiming, timingRows, 'buildCacheDecisionCard', cacheDecisionStart, undefined, { cards: cards.length });
 
   const proxyDecisionStart = performance.now();
+  cards.push(...buildRequestProxyCards(result, events || []));
   const proxyDecisionCard = buildProxyDecisionCard(result);
   if (proxyDecisionCard && !cards.some(c => c.id.startsWith('netlog-proxy-decision'))) {
     cards.push(proxyDecisionCard);
@@ -1094,7 +1088,7 @@ export function netlogToCards(
     certIssues: result.certIssues.length,
   });
 
-  return enrichedCards;
+  return enrichedCards.map(card => ({ ...card, evidenceFiles: { netlog: getFileIdentity(result) } }));
 }
 
 function buildTemporalCorrelationCards(result: AnalysisResult, events?: ParsedEvent[]): DiagnosticCard[] {
@@ -1263,30 +1257,128 @@ function buildCacheDecisionCard(result: AnalysisResult): DiagnosticCard | null {
   ]);
 }
 
+function buildRequestProxyCards(result: AnalysisResult, events: ParsedEvent[]): DiagnosticCard[] {
+  const requestIds = new Set(result.urlRequests.map(request => request.id));
+  const requestTypes = new Map<number, number>();
+  const redirectedRequests = new Set<number>();
+  const bindings: ParsedEvent[] = [];
+  const decisions = new Map<number, ParsedEvent[]>();
+  const ingest = (event: ParsedEvent) => {
+    if (event.source.typeName === 'URL_REQUEST' && requestIds.has(event.source.id)) {
+      requestTypes.set(event.source.id, event.source.type);
+      if (event.typeName === 'URL_REQUEST_REDIRECTED' || event.typeName === 'URL_REQUEST_DELEGATE_RECEIVED_REDIRECT') {
+        redirectedRequests.add(event.source.id);
+      }
+    }
+    if (event.typeName === 'HTTP_STREAM_JOB_CONTROLLER_BOUND') bindings.push(event);
+    if (event.typeName === 'HTTP_STREAM_JOB_CONTROLLER_PROXY_SERVER_RESOLVED'
+      && event.source.typeName === 'HTTP_STREAM_JOB_CONTROLLER') {
+      const list = decisions.get(event.source.id) || [];
+      list.push(event);
+      decisions.set(event.source.id, list);
+    }
+  };
+  // Keep only the small set of relevant events, never copy the complete event list.
+  events.forEach(ingest);
+  result.proxyEvents.forEach(ingest);
+  result.urlRequests.forEach(request => request.events.forEach(ingest));
+  const requestControllers = new Map<number, Set<number>>();
+  const controllerRequests = new Map<number, Set<number>>();
+  for (const event of bindings) {
+    const dependency = event.params.source_dependency;
+    const id = dependency?.id;
+    if (typeof id !== 'number' || !Number.isInteger(id)) continue;
+    const fromRequest = event.source.typeName === 'URL_REQUEST';
+    const fromController = event.source.typeName === 'HTTP_STREAM_JOB_CONTROLLER';
+    if (!fromRequest && !fromController) continue;
+    const requestId = fromRequest ? event.source.id : id;
+    const controllerId = fromRequest ? id : event.source.id;
+    const controllerEvents = decisions.get(controllerId);
+    const expectedType = fromRequest ? controllerEvents?.[0].source.type : requestTypes.get(requestId);
+    if (dependency.type !== undefined && expectedType !== undefined && dependency.type !== expectedType) continue;
+    if (fromController && controllerEvents?.length && event.source.type !== controllerEvents[0].source.type) continue;
+    const controllers = requestControllers.get(requestId) || new Set<number>();
+    controllers.add(controllerId);
+    requestControllers.set(requestId, controllers);
+    const requests = controllerRequests.get(controllerId) || new Set<number>();
+    requests.add(requestId);
+    controllerRequests.set(controllerId, requests);
+  }
+  return result.urlRequests.flatMap(request => {
+    const error = request.outcome?.state === 'failed' ? request.outcome.terminalCode : undefined;
+    if (error === undefined || redirectedRequests.has(request.id)) return [];
+    const controllers = requestControllers.get(request.id);
+    // Multiple controllers can represent redirects; shared controllers or
+    // conflicting decisions cannot safely identify the failing path.
+    if (controllers?.size !== 1) return [];
+    const controllerId = Array.from(controllers)[0];
+    if (controllerRequests.get(controllerId)?.size !== 1) return [];
+    const controllerEvents = decisions.get(controllerId);
+    if (!controllerEvents?.length) return [];
+    const rawChoices = new Set(controllerEvents.map(event => {
+      const value = event.params.proxy_chain ?? event.params.proxy_server;
+      return typeof value === 'string' ? value.trim() : '';
+    }));
+    if (rawChoices.size !== 1) return [];
+    const choice = Array.from(rawChoices)[0];
+    // Chromium currently emits "[scheme://host:port]". Accept legacy PAC
+    // notation too, but never treat DIRECT or an alternatives list as a proxy.
+    const modern = /^\[((?:https?|socks4|socks5|quic):\/\/[^\s,;\]]+)\]$/i.exec(choice);
+    const legacy = /^(?:PROXY|HTTPS?|SOCKS4?|SOCKS5)\s+[^;\s]+$/i.test(choice);
+    if (!modern && !legacy) return [];
+    const safeChoice = modern ? (() => {
+      try { const parsed = new URL(modern[1]); return `[${parsed.protocol}//${parsed.host}]`; }
+      catch { return '[代理地址无法安全解析]'; }
+    })() : sanitizeProxyValue(choice);
+    const decision = controllerEvents[0];
+    const proxyFailure = classifyNetError(error).catName === '代理';
+    const url = sanitizeDiagnosticUrl(request.url);
+    const eventIds = decision.originalEventId === undefined ? [`${controllerId}:${decision.typeName}`] : [String(decision.originalEventId)];
+    const terminalEventIds = request.outcome?.terminalEventId === undefined
+      ? [`${request.id}:REQUEST_ALIVE`] : [String(request.outcome.terminalEventId)];
+    return [{
+      id: generateId('netlog-proxy-request', request.id), source: 'netlog' as const,
+      category: 'proxy' as const, severity: 'warning' as const, confidence: 'medium' as const,
+      title: proxyFailure ? '请求记录代理路径失败' : '失败请求记录代理选择',
+      conclusion: proxyFailure
+        ? `${url} 的请求选择了代理，最终记录 ${getNetErrorDescription(error)}（${error}）；这证明代理类失败现象，具体故障原因仍需核验。`
+        : `${url} 的请求选择了代理，最终记录 ${getNetErrorDescription(error)}（${error}）；代理选择不能证明失败由代理导致，原因仍待确认。`,
+      scope: { type: 'single-request' as const, summary: '影响 1 个请求', affectedRequestCount: 1 },
+      evidence: [
+        { label: '请求 URL', value: url, source: 'netlog' as const, requestIds: [request.id], sourceIds: [request.id] },
+        { label: '代理选择', value: safeChoice, source: 'netlog' as const, sourceIds: [controllerId], eventIds },
+        { label: '请求终态错误', value: `${getNetErrorDescription(error)}（${error}）`, source: 'netlog' as const,
+          requestIds: [request.id], sourceIds: [request.id], eventIds: terminalEventIds },
+      ],
+      actions: [
+        { role: 'user' as const, title: '关闭自用代理后重试同一目标', detail: '仅对自己管理且允许关闭的代理，保持网络和目标不变，关闭后重试同一请求，测试后恢复原设置。受管代理请交由 IT 验证。',
+          risk: 'needs-approval' as const,
+          expectedResult: '记录同一目标重试是否仍出现相同错误；结果变化仅支持路径相关，不能单独确认根因。',
+          nextIfFailed: '若仍失败，保留同次 HAR 和 NetLog，交由 IT 对照请求终态和 source chain。' },
+        { role: 'it' as const, title: '联系 IT 核验受管代理', detail: '企业受管代理请联系 IT，提供请求标识、代理选择和终态错误，核验策略及对应代理路径。' },
+      ],
+      limitations: ['代理选择不等于代理已经成功建立连接；具体失败阶段和原因须结合该请求 source chain 及受控对比确认。'],
+      relatedRequestIds: [request.id], relatedSourceIds: [request.id, controllerId],
+      navigationTarget: { tab: 'requests' as const, requestIds: [request.id] },
+    }];
+  });
+}
+
 function buildProxyDecisionCard(result: AnalysisResult): DiagnosticCard | null {
   const proxyEventCount = categoryCount(result, 'proxy', result.proxyEvents.length);
   if (proxyEventCount === 0 && !result.proxyInfo.hasProxy) return null;
-
-  const relatedFailures = result.connectionFailures.filter(failure => classifyNetError(failure.error).catName === '代理');
-  const relatedRequestIds = Array.from(new Set(relatedFailures.flatMap(failure =>
-    failure.requestId !== undefined
-      ? [failure.requestId]
-      : result.urlRequests.filter(request => request.url === failure.url).map(request => request.id)
-  )));
 
   return addConfidenceDetails({
     id: generateId('netlog-proxy-decision', 0),
     source: 'netlog',
     category: 'proxy',
-    severity: relatedFailures.length > 0 ? 'warning' : 'info',
+    severity: 'info',
     confidence: 'medium',
     title: `代理决策链路 (${proxyEventCount} 条事件)`,
     conclusion: result.proxyInfo.hasProxy
-      ? `当前存在代理配置（${result.proxyInfo.proxyType || '未知模式'}），并采集到 ${proxyEventCount} 条代理决策事件；如失败与这些事件时间接近，应优先排查 PAC、代理可达性和 VPN 策略`
+      ? `当前存在代理配置（${result.proxyInfo.proxyType || '未知模式'}），并采集到 ${proxyEventCount} 条代理相关事件；配置和时间接近不足以证明某个请求使用代理或由代理导致失败。`
       : `采集到 ${proxyEventCount} 条代理相关事件，但未解析出稳定代理配置，建议进一步核验代理自动探测和 PAC 解析结果`,
-    scope: relatedRequestIds.length > 0
-      ? buildScope(relatedRequestIds.length, undefined, 'global')
-      : { type: 'global', summary: `记录到 ${proxyEventCount} 条代理事件，尚未确认受影响请求` },
+    scope: { type: 'global', summary: `记录到 ${proxyEventCount} 条代理事件，尚未确认受影响请求` },
     evidence: [
       { label: '代理模式', value: result.proxyInfo.proxyType || '未识别', source: 'netlog' as const },
       ...(result.proxyInfo.proxyList.length > 0 ? [{ label: '代理列表', value: result.proxyInfo.proxyList.slice(0, 5).map(sanitizeProxyValue).join(', '), source: 'netlog' as const }] : []),
@@ -1305,18 +1397,11 @@ function buildProxyDecisionCard(result: AnalysisResult): DiagnosticCard | null {
         title: '核验 PAC 与代理服务器',
         detail: '检查 PAC 返回结果、代理服务器健康状态、认证策略和目标域名分流规则',
       },
-      {
-        role: 'user',
-        title: '对比代理开关状态',
-        detail: '在符合安全策略的前提下，对比开启/关闭代理或 VPN 后同一 URL 的访问结果',
-      },
     ],
-    relatedRequestIds,
+    relatedRequestIds: [],
     relatedSourceIds: Array.from(new Set(result.proxyEvents.map(e => e.source.id))),
     navigationTarget: { tab: 'events', keyword: 'proxy' },
-  }, [
-    ...(relatedFailures.length > 0 ? [{ label: '代理终态错误', impact: 'positive' as const, detail: `${relatedFailures.length} 个请求记录代理类 net_error` }] : []),
-  ], proxyEventCount === 0 ? [{ label: '缺少过程事件', impact: 'negative', detail: '仅能依据代理配置判断，缺少代理解析过程' }] : [], [
+  }, [], proxyEventCount === 0 ? [{ label: '缺少过程事件', impact: 'negative', detail: '仅能依据代理配置判断，缺少代理解析过程' }] : [], [
     ...(result.proxyInfo.hasProxy ? [{ label: '代理配置背景', impact: 'neutral' as const, detail: '已解析到代理配置，但配置存在不等于请求由代理导致' }] : []),
     ...(proxyEventCount > 0 ? [{ label: '代理事件背景', impact: 'neutral' as const, detail: `采集到 ${proxyEventCount} 条代理相关事件` }] : []),
   ]);
@@ -1374,7 +1459,7 @@ function buildProtocolDecisionCard(result: AnalysisResult): DiagnosticCard | nul
       { label: '协议分布', value: protocolSummary, source: 'netlog' as const },
       { label: 'HTTP/2 事件', value: `${http2EventCount} 条，GOAWAY ${goawayCount} 条`, source: 'netlog' as const },
       { label: 'QUIC 事件', value: `${quicEventCount} 条`, source: 'netlog' as const },
-      ...(result.proxyInfo.hasProxy ? [{ label: '代理影响', value: '检测到代理/VPN，可能影响 QUIC 或 HTTP/2 协议协商', source: 'derived' as const }] : []),
+      ...(result.proxyInfo.hasProxy ? [{ label: '代理环境', value: '检测到代理配置；是否影响协议协商需核验同一请求链', source: 'derived' as const }] : []),
       ...protocolErrorEvidence.map((event, i) => ({
         label: `协议错误 ${i + 1}`,
         value: `${formatNetlogTime(event.time)} · ${event.typeName} · net_error=${event.error}`,
@@ -1473,18 +1558,11 @@ function buildProxyCard(proxyInfo: ProxyInfo, result: AnalysisResult): Diagnosti
     category: 'proxy',
     severity: 'info',
     confidence: 'high',
-    title: proxyInfo.isVPN ? '检测到 VPN 环境' : '检测到代理服务器配置',
-    conclusion: proxyInfo.isVPN
-      ? '日志中检测到 VPN 使用迹象；这说明网络路径可能被改变，但不能单独证明 VPN 导致请求失败或变慢'
-      : `当前配置了代理（模式: ${proxyInfo.proxyType}）；配置存在是环境事实，不等于代理故障`,
+    title: '检测到代理服务器配置',
+    conclusion: `当前配置了代理（模式: ${proxyInfo.proxyType || '未知'}）；配置存在是环境事实，不等于请求使用代理或代理故障，也不足以确定 VPN 类型`,
     scope: { type: 'global', summary: '代理环境事实，受影响请求数尚未确认' },
     evidence,
     actions: [
-      {
-        role: 'user',
-        title: '临时关闭代理对比',
-        detail: '在公司安全策略允许的情况下，临时关闭代理/VPN 后对比同一请求；测试后恢复原设置，恢复只提高代理路径相关性',
-      },
       {
         role: 'it',
         title: '检查代理配置',
@@ -1536,6 +1614,14 @@ export function checkNetlogQuality(result: AnalysisResult): CollectionQuality {
   const issues: CollectionQuality['issues'] = [];
   const missingFields: string[] = [];
   const recommendations: string[] = [];
+  const assessment = result.qualityReport?.assessment;
+  const dataIncomplete = assessment?.availability === 'partial' || assessment?.availability === 'unavailable';
+  if (dataIncomplete) {
+    issues.push({
+      type: 'insufficient_data', severity: 'warning', message: '存在隔离或缺失事件',
+      detail: '坏事件不参与终态、耗时和状态推断；未发现错误不能证明正常，也不能证明故障已经恢复。',
+    });
+  }
 
   // 检查事件数量
   if (result.totalEvents < 50) {
@@ -1652,7 +1738,9 @@ export function checkNetlogQuality(result: AnalysisResult): CollectionQuality {
 
   return {
     source: 'netlog',
-    isDiagnosable: result.totalEvents >= 20 && result.urlRequests.length > 0,
+    dataIncomplete,
+    coverage: assessment?.facts,
+    isDiagnosable: (assessment?.facts.reliableRecords ?? result.totalEvents) >= 20 && result.urlRequests.length > 0,
     issues,
     missingFields: missingFields.length > 0 ? missingFields : undefined,
     recommendations: recommendations.length > 0 ? recommendations : undefined,
@@ -1671,6 +1759,15 @@ export function buildNetlogDiagnosisSummary(
   const totalStart = performance.now();
   const cardsStart = performance.now();
   const cards = netlogToCards(result, suggestions, events);
+  if (result.qualityReport?.assessment?.availability === 'partial') {
+    for (const card of cards) {
+      if (card.confidence === 'high') card.confidence = 'medium';
+      card.confidenceFactors = [...(card.confidenceFactors || []), {
+        label: '事件完整性受限', impact: 'negative', detail: '存在隔离事件，缺失证据限制完整性与终态判断。',
+      }];
+      card.limitations = [...(card.limitations || []), '坏事件已隔离；相关终态、缺少事件与恢复情况需重新采集验证。'];
+    }
+  }
   recordTiming(debugTiming, timingRows, 'netlogToCards', cardsStart, undefined, { cards: cards.length });
 
   const qualityStart = performance.now();

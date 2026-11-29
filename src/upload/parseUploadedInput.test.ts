@@ -275,7 +275,9 @@ describe('parseUploadedInput', () => {
       rawDataId: 'netlog-1',
       dataset: { status: 'unavailable' },
     });
-    expect(parseNetlogInWorkerMock).toHaveBeenCalledWith({ events: [] }, { onProgress });
+    expect(parseNetlogInWorkerMock).toHaveBeenCalledWith({ events: [] }, {
+      intakeTaskId: 'upload-task', onProgress, onStructuredProgress: undefined,
+    });
   });
 
   it('useWorker=true 时调用 HAR worker 并返回 rawDataId', async () => {
@@ -299,7 +301,9 @@ describe('parseUploadedInput', () => {
       rawData: { log: { entries: [] } },
       rawDataId: 'har-1',
     });
-    expect(parseHarInWorkerMock).toHaveBeenCalledWith({ log: { entries: [] } }, repairInfo, { onProgress: undefined });
+    expect(parseHarInWorkerMock).toHaveBeenCalledWith({ log: { entries: [] } }, repairInfo, {
+      intakeTaskId: 'upload-task', onProgress: undefined, onStructuredProgress: undefined,
+    });
   });
 
   it('useWorker=true 时调用 Log worker', async () => {
@@ -364,6 +368,17 @@ describe('parseUploadedInput', () => {
       expect.objectContaining({ hint: 'trace' }),
     );
     expect(parseNetlogInWorkerMock).not.toHaveBeenCalled();
+  });
+
+  it('取消发生在 Trace 客户端加载前时，不再创建专用 Worker', async () => {
+    await expect(parseUploadedInput({
+      data: new File(['{"traceEvents":[]}'], 'cancelled.trace'),
+      fileTypeHint: 'trace', useWorker: true,
+      traceOwnerId: 'file-B', taskId: 'intake-B',
+      isCancelled: () => true,
+    })).rejects.toMatchObject({ detail: { code: 'TRACE_CANCELLED' } });
+    expect(cancelActiveTraceWorkerTaskMock).not.toHaveBeenCalled();
+    expect(inspectTraceUploadInWorkerMock).not.toHaveBeenCalled();
   });
 
   it('parser selected 后按五阶段单调投影 Trace Worker 子阶段', async () => {
@@ -559,7 +574,9 @@ describe('parseUploadedInput', () => {
         error: 'Dataset 模式尚未启用，当前使用大文件摘要 fallback。',
       },
     });
-    expect(parseLargeNetlogFileInWorkerMock).toHaveBeenCalledWith(file, { onProgress, singleScanDataset: true });
+    expect(parseLargeNetlogFileInWorkerMock).toHaveBeenCalledWith(file, {
+      intakeTaskId: 'upload-task', onProgress, onStructuredProgress: undefined, singleScanDataset: true,
+    });
     expect(parseNetlogInWorkerMock).not.toHaveBeenCalled();
   });
 
@@ -614,7 +631,9 @@ describe('parseUploadedInput', () => {
       status: 'fallback',
       error: 'Dataset 模式尚未启用，当前使用大文件摘要 fallback。',
     });
-    expect(parseLargeNetlogFileInWorkerMock).toHaveBeenCalledWith(file, { onProgress, singleScanDataset: false });
+    expect(parseLargeNetlogFileInWorkerMock).toHaveBeenCalledWith(file, {
+      intakeTaskId: 'upload-task', onProgress, onStructuredProgress: undefined, singleScanDataset: false,
+    });
   });
 
   it('single scan flag 开启时大 NetLog 返回 ready Dataset 状态', async () => {
@@ -657,7 +676,9 @@ describe('parseUploadedInput', () => {
         updatedAt: expect.any(Number),
       },
     });
-    expect(parseLargeNetlogFileInWorkerMock).toHaveBeenCalledWith(file, { onProgress, singleScanDataset: true });
+    expect(parseLargeNetlogFileInWorkerMock).toHaveBeenCalledWith(file, {
+      intakeTaskId: 'upload-task', onProgress, onStructuredProgress: undefined, singleScanDataset: true,
+    });
     expect(parseNetlogInWorkerMock).not.toHaveBeenCalled();
   });
 
@@ -692,8 +713,12 @@ describe('parseUploadedInput', () => {
         error: 'Dataset 模式尚未启用，当前使用大文件摘要 fallback。',
       },
     });
-    expect(parseLargeNetlogFileInWorkerMock).toHaveBeenNthCalledWith(1, file, { onProgress, singleScanDataset: true });
-    expect(parseLargeNetlogFileInWorkerMock).toHaveBeenNthCalledWith(2, file, { onProgress, singleScanDataset: false });
+    expect(parseLargeNetlogFileInWorkerMock).toHaveBeenNthCalledWith(1, file, {
+      intakeTaskId: 'upload-task', onProgress, onStructuredProgress: undefined, singleScanDataset: true,
+    });
+    expect(parseLargeNetlogFileInWorkerMock).toHaveBeenNthCalledWith(2, file, {
+      intakeTaskId: 'upload-task', onProgress, onStructuredProgress: undefined, singleScanDataset: false,
+    });
     expect(onProgress).toHaveBeenCalledWith('Single scan Dataset 构建失败，正在回退到大文件摘要解析...');
     expect(consoleWarnSpy).toHaveBeenCalledWith('[netlog-large]', expect.objectContaining({
       event: 'parseUploadedInput:single-scan-fallback',
@@ -709,5 +734,19 @@ describe('parseUploadedInput', () => {
     parseLargeNetlogFileInWorkerMock.mockRejectedValueOnce(error);
     await expect(parseUploadedInput({ data: file, fileTypeHint: 'netlog', useWorker: true })).rejects.toBe(error);
     expect(parseLargeNetlogFileInWorkerMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['WorkerCancellationError', 'WorkerTimeoutError', 'WorkerResourceStopError'])('does not restart cancelled/limited parsing through fallback: %s', async name => {
+    const file = new File(['{}'], 'large-netlog.json');
+    Object.defineProperty(file, 'size', { value: 101 * 1024 * 1024 });
+    window.localStorage.setItem('netlog_single_scan_dataset', '1');
+    const error = new Error('Cancellation not confirmed');
+    error.name = name;
+    parseLargeNetlogFileInWorkerMock.mockRejectedValueOnce(error);
+    await expect(parseUploadedInput({ data: file, fileTypeHint: 'netlog', useWorker: true, taskId: 'B' })).rejects.toBe(error);
+    expect(parseLargeNetlogFileInWorkerMock).toHaveBeenCalledTimes(1);
+    expect(parseLargeNetlogFileInWorkerMock).toHaveBeenCalledWith(file, {
+      intakeTaskId: 'B', onProgress: undefined, onStructuredProgress: undefined, singleScanDataset: true,
+    });
   });
 });

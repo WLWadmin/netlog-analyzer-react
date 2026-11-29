@@ -1,0 +1,9 @@
+.file-format-icon { display: inline-flex; align-items: center; flex-shrink: 0; color: var(--text-muted); }
+.file-format-icon[data-file-format="netlog"] { color: #285fc8; }
+.file-format-icon[data-file-format="har"] { color: #176b52; }
+.file-format-icon[data-file-format="trace"] { color: #7852b3; }
+.file-format-icon[data-file-format="log"] { color: #a15d16; }
+[data-theme="dark"] .file-format-icon[data-file-format="netlog"] { color: #8abdff; }
+[data-theme="dark"] .file-format-icon[data-file-format="har"] { color: #77c9a7; }
+[data-theme="dark"] .file-format-icon[data-file-format="trace"] { color: #bf9ce9; }
+[data-theme="dark"] .file-format-icon[data-file-format="log"] { color: #e8b576; }

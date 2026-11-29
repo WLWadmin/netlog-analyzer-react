@@ -1,5 +1,6 @@
 import { isRecord, type NetlogEventRecord } from './rootFormatGuard';
 import { harTimingContradictions } from './harTimingValidity';
+import { readRequestNetError } from '../netlog/requestNetError';
 
 export interface FileQualityLocation {
   jsonPath: string;
@@ -25,6 +26,49 @@ export interface FileQualityReport {
   checkedRecords: number;
   scope: 'records' | 'partial';
   issues: FileQualityIssue[];
+  assessment?: FileQualityAssessment;
+}
+
+export type QualityCount = { state: 'exact'; value: number } | { state: 'unknown' };
+
+export interface QualityScanFacts {
+  originalRecords: QualityCount;
+  reliableRecords: number;
+  quarantinedRecords: number;
+  excludedRecords: QualityCount;
+  scanComplete: boolean;
+  diagnosticFieldsInvalid: boolean;
+  repaired?: boolean;
+  /** Accepted records only; issue counts and bounded examples are not denominators. */
+  missingFieldRecords?: QualityCount;
+  timingIncompleteRecords?: QualityCount;
+  confirmedUnparsedRecords?: number;
+}
+
+export interface FileQualityAssessment {
+  grade: { kind: 'har'; value: 'Q0' | 'Q1' | 'Q2' | 'Q3' | 'Q4' } | { kind: 'native-only' };
+  availability: 'complete' | 'partial' | 'empty' | 'unavailable';
+  facts: QualityScanFacts;
+}
+
+/** Call only with parser/scanner facts; legacy checkedRecords is not a total. */
+export function assessFileQuality(format: FileQualityReport['format'], facts: QualityScanFacts): FileQualityAssessment {
+  const partial = !facts.scanComplete || facts.originalRecords.state === 'unknown'
+    || facts.quarantinedRecords > 0 || facts.excludedRecords.state === 'unknown'
+    || facts.excludedRecords.value > 0;
+  const empty = facts.scanComplete && facts.originalRecords.state === 'exact'
+    && facts.originalRecords.value === 0 && facts.reliableRecords === 0;
+  const availability = empty ? 'empty' : facts.reliableRecords === 0 ? 'unavailable'
+    : partial ? 'partial' : 'complete';
+  return {
+    grade: format === 'har' ? {
+      kind: 'har',
+      value: availability === 'unavailable' ? 'Q4' : partial ? 'Q3'
+        : facts.diagnosticFieldsInvalid ? 'Q2' : facts.repaired ? 'Q1' : 'Q0',
+    } : { kind: 'native-only' },
+    availability,
+    facts,
+  };
 }
 
 // Fixed issue vocabulary and bounded locators keep Worker messages independent
@@ -32,9 +76,22 @@ export interface FileQualityReport {
 export function createFileQualityCollector(format: FileQualityReport['format']) {
   const issues = new Map<FileQualityCode, FileQualityIssue>();
   let checkedRecords = 0;
+  let diagnosticFieldsInvalid = false;
+  let missing = false;
+  let timingIncomplete = false;
+  let missingFieldRecords = 0;
+  let timingIncompleteRecords = 0;
   return {
-    record() { checkedRecords += 1; },
+    record() { checkedRecords += 1; missing = false; timingIncomplete = false; },
+    accepted(timestampMissing = false) {
+      if (missing || timestampMissing) missingFieldRecords += 1;
+      if (timingIncomplete) timingIncompleteRecords += 1;
+    },
     add(code: FileQualityCode, location: FileQualityLocation, severity: FileQualityIssue['severity'] = 'warning') {
+      if (code === 'missing' || code === 'unavailable') missing = true;
+      if (['missing', 'unavailable', 'number', 'structure', 'timing'].includes(code)
+        && /\.(?:time|timings)(?:\.|$)/.test(location.jsonPath)) timingIncomplete = true;
+      if (code !== 'recovery' && /^\$\.log\.entries\[/.test(location.jsonPath)) diagnosticFieldsInvalid = true;
       let issue = issues.get(code);
       if (!issue) {
         issue = { code, severity, count: 0, samples: [] };
@@ -45,11 +102,17 @@ export function createFileQualityCollector(format: FileQualityReport['format']) 
       if (issue.samples.length < 8) issue.samples.push(location);
       else if (severity === 'fatal') issue.samples[7] = location;
     },
-    finish(scope: FileQualityReport['scope'] = 'records'): FileQualityReport {
+    finish(scope: FileQualityReport['scope'] = 'records', facts?: Omit<QualityScanFacts, 'diagnosticFieldsInvalid'>): FileQualityReport {
       const groups = Array.from(issues.values()).map(issue => ({ ...issue, samples: [...issue.samples] }));
       return {
         format, checkedRecords, scope, issues: groups,
         status: groups.some(issue => issue.severity === 'fatal') ? 'fatal' : groups.length ? 'issues' : 'checked',
+        ...(facts ? { assessment: assessFileQuality(format, {
+          ...facts, diagnosticFieldsInvalid,
+          missingFieldRecords: { state: 'exact', value: missingFieldRecords },
+          timingIncompleteRecords: { state: 'exact', value: timingIncompleteRecords },
+          confirmedUnparsedRecords: facts.quarantinedRecords + (facts.excludedRecords.state === 'exact' ? facts.excludedRecords.value : 0),
+        }) } : {}),
       };
     },
   };
@@ -61,6 +124,13 @@ export class FileQualityError extends Error {
   constructor(public readonly qualityReport: FileQualityReport, message = '文件质量校验失败，请查看字段位置并重新导出文件。') {
     super(message);
     this.name = 'FileQualityError';
+    // A stopped parser has released no usable result. Record scan locators
+    // remain factual, but they do not establish an original-file denominator.
+    qualityReport.assessment ??= assessFileQuality(qualityReport.format, {
+      originalRecords: { state: 'unknown' }, reliableRecords: 0,
+      quarantinedRecords: 0, excludedRecords: { state: 'unknown' },
+      scanComplete: false, diagnosticFieldsInvalid: true,
+    });
   }
 }
 
@@ -76,6 +146,13 @@ export function parseNetlogJson(text: string): unknown {
     if (error instanceof SyntaxError) throw fatalFileQuality('netlog', 'syntax');
     throw error;
   }
+}
+
+export function readNetlogTime(value: unknown): number | undefined {
+  const time = typeof value === 'number' ? value
+    : typeof value === 'string' && /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(value.trim())
+      ? Number(value) : undefined;
+  return time !== undefined && Number.isFinite(time) && time >= 0 ? time : undefined;
 }
 
 export function checkHarEntry(collector: FileQualityCollector, value: unknown, requestId: number): boolean {
@@ -161,14 +238,15 @@ export function checkHarEntry(collector: FileQualityCollector, value: unknown, r
     numeric(timings, key, `timings.${key}`, ['send', 'wait', 'receive'].includes(key));
   }
   harTimingContradictions(value.time, timings).forEach(path => collector.add('timing', location(path)));
+  if (valid) collector.accepted(value.startedDateTime === undefined || value.startedDateTime === '');
   return valid;
 }
 
-export function checkNetlogEvent(collector: FileQualityCollector, value: unknown, eventId: number, root = '$.events'): value is NetlogEventRecord {
+export function checkNetlogEvent(collector: FileQualityCollector, value: unknown, eventId: number, root = '$.events', severity: FileQualityIssue['severity'] = 'fatal'): value is NetlogEventRecord {
   collector.record();
   const base = `${root}[${eventId}]`;
   if (!isRecord(value)) {
-    collector.add('structure', { jsonPath: base, eventId }, 'fatal');
+    collector.add('structure', { jsonPath: base, eventId }, severity);
     return false;
   }
   const source = isRecord(value.source) ? value.source : undefined;
@@ -179,23 +257,29 @@ export function checkNetlogEvent(collector: FileQualityCollector, value: unknown
   });
   let valid = true;
   const invalid = (path: string, missing: boolean) => {
-    collector.add(missing ? 'missing' : 'number', location(path), 'fatal');
+    collector.add(missing ? 'missing' : 'number', location(path), severity);
     valid = false;
   };
-  const time = value.time;
-  const parsedTime = typeof time === 'string' && time.trim() !== '' ? Number(time) : time;
-  if (typeof parsedTime !== 'number' || !Number.isFinite(parsedTime) || parsedTime < 0) invalid('time', time === undefined);
+  if (readNetlogTime(value.time) === undefined) invalid('time', value.time === undefined);
   for (const [path, field] of [
     ['type', value.type],
     [source ? 'source.id' : 'source_id', sourceId],
     [source ? 'source.type' : 'source_type', source?.type ?? value.source_type],
   ] as const) {
-    if (typeof field !== 'number' || !Number.isSafeInteger(field) || field < 0) invalid(path, field === undefined);
+    if (typeof field !== 'number' || !Number.isSafeInteger(field) || field < 0 || field > 0xffffffff) invalid(path, field === undefined);
   }
   if (value.phase !== undefined && (typeof value.phase !== 'number' || ![0, 1, 2].includes(value.phase))) {
-    collector.add('number', location('phase'), 'fatal');
+    collector.add('number', location('phase'), severity);
     valid = false;
   }
-  if (value.params !== undefined && !isRecord(value.params)) collector.add('structure', location('params'));
+  if (value.params !== undefined && !isRecord(value.params)) {
+    collector.add('structure', location('params'));
+    valid = false;
+  }
+  if (isRecord(value.params) && value.params.net_error !== undefined
+    && readRequestNetError(value.params.net_error) === undefined) {
+    invalid('params.net_error', false);
+  }
+  if (valid) collector.accepted();
   return valid;
 }

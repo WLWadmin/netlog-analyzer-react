@@ -72,8 +72,17 @@ describe('NetLog full-vs-stream parity comparator', () => {
     const signature = buildNetlogParitySignature(full);
     const serialized = JSON.stringify(signature);
 
-    // Coverage-aware duration copy and deduplicated impact are part of this signature.
-    expect(hashNetlogParityValue(signature)).toBe('fnv1a32:b2fca178');
+    // WP01 distinguishes missing terminal codes from a successful transmission;
+    // raw event IDs are retained, while user text no longer claims all requests succeeded.
+    expect(full.result.urlRequests[0].outcome?.state).toBe('unknown');
+    // The fixture's sparse phase data cannot explain most of its total duration.
+    expect(signature).toMatchObject({ diagnosis: { cards: expect.arrayContaining([
+      expect.objectContaining({
+        category: 'performance',
+        titleHash: hashNetlogParityValue('请求生命周期：主要耗时阶段待确认'),
+      }),
+    ]) } });
+    expect(hashNetlogParityValue(signature)).toBe('fnv1a32:03eaba72');
     expect(serialized).not.toContain('SECRET_VALUE');
     expect(serialized).not.toContain('parity.example.invalid');
   });

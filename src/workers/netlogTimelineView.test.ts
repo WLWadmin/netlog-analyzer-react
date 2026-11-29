@@ -21,7 +21,8 @@ describe('buildNetlogTimelineView', () => {
     const view = buildNetlogTimelineView(index);
 
     expect(view.timeTickOffset).toBe(1741095022562);
-    expect(view.timeRange).toEqual({ start: 0, end: 100, duration: 100 });
+    expect(view.timeRange).toEqual({ start: 0, end: 100, duration: 100, available: true });
+    expect(view.timeCoverage).toEqual({ timedEventCount: 3, untimedEventCount: 0 });
     expect(view.buckets.reduce((sum, bucket) => sum + bucket.eventCount, 0)).toBe(3);
     expect(view.buckets.reduce((sum, bucket) => sum + bucket.errorCount, 0)).toBe(2);
     expect(view.topEventTypes[0]).toEqual({ name: 'SOCKET_CONNECT', count: 2, errorCount: 2 });
@@ -49,7 +50,7 @@ describe('buildNetlogTimelineView', () => {
 
     const view = buildNetlogTimelineView(index);
 
-    expect(view.timeRange).toEqual({ start: 0, end: count - 1, duration: count - 1 });
+    expect(view.timeRange).toEqual({ start: 0, end: count - 1, duration: count - 1, available: true });
     expect(view.buckets.reduce((sum, bucket) => sum + bucket.eventCount, 0)).toBe(count);
     expect(view.notableEvents).toHaveLength(100);
     const late = buildNetlogTimelineView(index, {
@@ -79,5 +80,64 @@ describe('buildNetlogTimelineView', () => {
       return view.notableEvents.map(event => event.eventId);
     });
     expect(ids).toEqual([0, 1, 2, 3]);
+  });
+
+  it('不把缺失时间回退为 0ms，并从窗口选择中排除无时间事件', () => {
+    const index: CompactEventIndex = {
+      count: 3,
+      time: [Number.NaN, 50, Number.NaN],
+      typeId: [1, 1, 1],
+      sourceTypeId: [10, 10, 11],
+      sourceId: [100, 100, 101],
+      phase: [0, 0, 0],
+      flags: [1, 0, 1],
+      byteStart: [0, 10, 20],
+      byteEnd: [9, 19, 29],
+      eventTypeNames: { 1: 'URL_REQUEST_START_JOB' },
+      sourceTypeNames: { 10: 'URL_REQUEST', 11: 'SOCKET' },
+    };
+
+    const view = buildNetlogTimelineView(index);
+    const selected = buildNetlogTimelineView(index, {
+      range: { start: 50, end: 50, includeEnd: true },
+    }, view);
+
+    expect(view.timeRange).toEqual({ start: 50, end: 50, duration: 0, available: true });
+    expect(view.timeCoverage).toEqual({ timedEventCount: 1, untimedEventCount: 2 });
+    expect(view.buckets).toEqual([
+      expect.objectContaining({ start: 50, end: 50, eventCount: 1, errorCount: 0 }),
+    ]);
+    expect(view.selection).toMatchObject({ eventCount: 3, errorCount: 2, sourceCount: 2 });
+    expect(selected.selection).toMatchObject({ eventCount: 1, errorCount: 0, sourceCount: 1 });
+    const untimedSource = view.sourceActivity.find(source => source.sourceId === 101);
+    expect(untimedSource).toBeDefined();
+    expect(untimedSource).not.toHaveProperty('firstTime');
+    expect(untimedSource).not.toHaveProperty('lastTime');
+    expect(view.evidenceGaps).toContain(
+      '2 个事件缺少有效时间，未计入时间桶；它们仍可通过 Source/Event 查询复核。',
+    );
+  });
+
+  it('没有任何有效时间时明确标记不可绘制', () => {
+    const index: CompactEventIndex = {
+      count: 1,
+      time: [Number.NaN],
+      typeId: [1],
+      sourceTypeId: [10],
+      sourceId: [100],
+      phase: [0],
+      flags: [1],
+      byteStart: [0],
+      byteEnd: [9],
+    };
+
+    const view = buildNetlogTimelineView(index);
+
+    expect(view.timeRange).toEqual({ start: 0, end: 0, duration: 0, available: false });
+    expect(view.timeCoverage).toEqual({ timedEventCount: 0, untimedEventCount: 1 });
+    expect(view.buckets[0]).toMatchObject({ eventCount: 0, errorCount: 0 });
+    expect(view.evidenceGaps).toContain(
+      '所有事件都缺少有效时间，不能绘制 Timeline 或选择时间窗口。',
+    );
   });
 });

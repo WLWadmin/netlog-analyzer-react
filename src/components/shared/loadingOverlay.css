@@ -1,0 +1,51 @@
+.loading-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: var(--space-6);
+  color: var(--overlay-text);
+  background: var(--overlay-scrim);
+}
+
+.loading-overlay__indicator {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 64px;
+  height: 64px;
+  color: var(--color-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--color-primary-border);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-overlay);
+}
+
+.loading-overlay__indicator .anticon {
+  color: currentColor;
+  font-size: 30px;
+}
+
+.loading-overlay__content {
+  width: min(80%, 400px);
+  text-align: center;
+}
+
+.loading-overlay__phase {
+  margin-bottom: var(--space-3);
+  color: var(--overlay-text);
+  font-size: var(--font-size-lg);
+  font-weight: var(--font-weight-semibold);
+}
+
+.loading-overlay__progress {
+  margin-bottom: var(--space-3);
+}
+
+.loading-overlay__message {
+  color: var(--overlay-text-muted);
+  font-size: var(--font-size-sm);
+}

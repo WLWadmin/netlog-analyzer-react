@@ -1,4 +1,5 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import type { VerificationOS } from '../../diagnosis/shared/manualVerification';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { Button, Card, Collapse, Tag, message } from 'antd';
 import {
   CheckCircleOutlined,
@@ -25,11 +26,21 @@ import DiagnosisCoveragePanel from './DiagnosisCoveragePanel';
 import IncidentEpisodeList from './IncidentEpisodeList';
 import NoviceTroubleshootingFlow from './NoviceTroubleshootingFlow';
 import './FinalDiagnosisFlow.css';
+import { useFileViewState, useFileViewPosition } from '../../contexts/useFileViewState';
+import { useDiagnosisReadingOwner } from './DiagnosisReadingContext';
+import WorkbenchDetail from './WorkbenchDetail';
+import DiagnosticCard from './DiagnosticCard';
+import NetlogProblemOverview from '../netlog/NetlogProblemOverview';
+import type { URLRequest } from '../../parsers/netlog/parser';
+import type { HarRequestEntry } from '../../harParser';
+import { manualTargetFromUrl } from '../../diagnosis/shared/manualVerification';
+import { getNetlogPriorityFindings, type NetlogPriorityFinding } from '../../diagnosis/shared/netlogPriorityFindings';
 
 interface FinalDiagnosisPanelProps {
   finalSummary?: FinalDiagnosisSummary;
   onShowExpertDetails?: () => void;
   hideReferenceConclusions?: boolean;
+  showTopProblems?: boolean;
   title?: string;
   modeLabelOverride?: string;
   expertButtonText?: string;
@@ -38,6 +49,10 @@ interface FinalDiagnosisPanelProps {
     onClick: () => void;
   };
   coverage?: DiagnosisCoverage;
+  netlogWorkbench?: boolean;
+  defaultOS?: VerificationOS;
+  netlogRequests?: URLRequest[];
+  harRequests?: HarRequestEntry[];
   onOpenHarRequests?: (requestIds: number[]) => void;
   onOpenNetlogEvidence?: (sourceIds: number[], eventIds: string[]) => void;
   onOpenUnexplained?: (requestIds: number[], sourceIds: number[]) => void;
@@ -110,14 +125,15 @@ function conclusionRequestIds(
   ]));
 }
 
-function buildCopyText(finalSummary: FinalDiagnosisSummary, troubleshootingRecordText: string): string {
+function buildCopyText(finalSummary: FinalDiagnosisSummary, troubleshootingRecordText: string, priorities?: NetlogPriorityFinding[]): string {
+  const headline = priorities?.map(item => item.conclusion) ?? finalSummary.headline;
   const lines: string[] = [
     `诊断模式：${modeLabelMap[finalSummary.mode]}`,
-    `摘要：${finalSummary.executiveSummary}`,
+    `摘要：${priorities ? headline[0]?.title ?? '本次采集未形成可优先处置的网络问题。' : finalSummary.executiveSummary}`,
     `数据质量：${statusText(finalSummary.status)}`,
     '',
     '最终结论：',
-    ...finalSummary.headline.map((item, index) => [
+    ...headline.map((item, index) => [
       `${index + 1}. ${item.userFacingSummary}`,
       `   现象与边界：${item.problem}`,
       `   原因：${item.reason}`,
@@ -125,10 +141,13 @@ function buildCopyText(finalSummary: FinalDiagnosisSummary, troubleshootingRecor
       `   置信度：${item.confidenceText}`,
       ...item.keyEvidence.slice(0, 3).map(evidence => `   支持证据：${evidence.label}=${evidence.value}`),
       (() => {
-        const requestIds = conclusionRequestIds(finalSummary, item);
+        const relatedCardIds = priorities?.[index]?.useLightRetest ? item.relatedCardIds.slice(0, 1) : item.relatedCardIds;
+        const requestIds = conclusionRequestIds(finalSummary, { ...item, relatedCardIds });
         return requestIds.length > 0 ? `   请求引用 ID：${requestIds.join('、')}` : undefined;
       })(),
-      item.primaryAction ? `   下一步：${item.primaryAction.title} - ${item.primaryAction.detail}` : undefined,
+      priorities?.[index]?.useLightRetest
+        ? '   下一步：操作可以安全重复时再试一次，仍然慢就将现有摘要转交支持人员。'
+        : item.primaryAction ? `   下一步：${item.primaryAction.title} - ${item.primaryAction.detail}` : undefined,
     ].filter(Boolean).join('\n')),
     '',
     '用户已尝试：',
@@ -138,11 +157,11 @@ function buildCopyText(finalSummary: FinalDiagnosisSummary, troubleshootingRecor
   if (finalSummary.missingInfo.length > 0) {
     lines.push('', '还缺什么信息：');
     finalSummary.missingInfo.slice(0, 5).forEach((item, index) => {
-      lines.push(`${index + 1}. ${item.title}：${item.recommendation}`);
+      lines.push(`${index + 1}. ${item.title}：${priorities ? item.reason : item.recommendation}`);
     });
   }
 
-  if (finalSummary.rootCauseClusters.length > 0) {
+  if (!priorities && finalSummary.rootCauseClusters.length > 0) {
     lines.push('', '主事件：');
     finalSummary.rootCauseClusters.slice(0, 3).forEach((cluster, index) => {
       lines.push(`${index + 1}. ${cluster.summary}`);
@@ -158,33 +177,53 @@ const FinalDiagnosisPanel: React.FC<FinalDiagnosisPanelProps> = ({
   finalSummary,
   onShowExpertDetails,
   hideReferenceConclusions = false,
+  showTopProblems = false,
   title,
   modeLabelOverride,
   expertButtonText,
   evidenceButton,
   coverage,
+  netlogWorkbench = false,
+  defaultOS,
+  netlogRequests,
+  harRequests,
   onOpenHarRequests,
   onOpenNetlogEvidence,
   onOpenUnexplained,
 }) => {
-  const [expandedConclusionIds, setExpandedConclusionIds] = useState<string[]>([]);
-  const [troubleshootingRecordText, setTroubleshootingRecordText] = useState('尚未执行恢复操作。');
-  const [showCopyFallback, setShowCopyFallback] = useState(false);
+  const fallbackOwner = useRef({});
+  const owner = useDiagnosisReadingOwner(finalSummary ?? fallbackOwner.current);
+  const [expandedConclusionIds, setExpandedConclusionIds] = useFileViewState<string[]>(owner, 'final-diagnosis', 'expanded', []);
+  const [sections, setSections] = useFileViewState<string[]>(owner, 'final-diagnosis', 'sections', []);
+  const readingRef = useRef<HTMLDivElement>(null);
+  useFileViewPosition(owner, 'final-diagnosis', readingRef);
+  const [troubleshootingRecordText, setTroubleshootingRecordText] = useFileViewState(owner, 'final-diagnosis', 'troubleshooting-record', '尚未执行恢复操作。');
+  const [focusedRecords, setFocusedRecords] = useFileViewState<Record<string, string>>(owner, 'final-diagnosis', 'netlog-focused-records', {});
+  const [copyFallbackText, setCopyFallbackText] = useState('');
   const { openExportPreview, exportPreview } = useExportPreview(finalSummary);
+  const priorities = useMemo(
+    () => finalSummary && netlogWorkbench ? getNetlogPriorityFindings(finalSummary, netlogRequests ?? []) : undefined,
+    [finalSummary, netlogRequests, netlogWorkbench]
+  );
 
   const copyableText = useMemo(
-    () => finalSummary ? buildCopyText(finalSummary, troubleshootingRecordText) : '',
-    [finalSummary, troubleshootingRecordText]
+    () => finalSummary ? buildCopyText(finalSummary, [
+      ...(netlogWorkbench ? Object.values(focusedRecords) : []), troubleshootingRecordText,
+    ].filter(Boolean).join('\n'), priorities) : '',
+    [finalSummary, focusedRecords, netlogWorkbench, priorities, troubleshootingRecordText]
   );
-  const handleRecordTextChange = useCallback((text: string) => setTroubleshootingRecordText(text), []);
-  const handleCopy = async () => {
+  const handleRecordTextChange = useCallback((text: string) => setTroubleshootingRecordText(text), [setTroubleshootingRecordText]);
+  const handleFocusedRecordChange = useCallback((id: string, record: string) => {
+    setFocusedRecords(previous => (previous[id] || '') === record ? previous : { ...previous, [id]: record });
+  }, [setFocusedRecords]);
+  const handleCopy = async (text = copyableText) => {
     try {
       if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
-      await navigator.clipboard.writeText(copyableText);
-      setShowCopyFallback(false);
+      await navigator.clipboard.writeText(text);
+      setCopyFallbackText('');
       message.success('已复制给 IT / 客服的信息');
     } catch {
-      setShowCopyFallback(true);
+      setCopyFallbackText(text);
       message.warning('自动复制不可用，请在下方手动选择全文复制');
     }
   };
@@ -199,9 +238,29 @@ const FinalDiagnosisPanel: React.FC<FinalDiagnosisPanelProps> = ({
 
   if (!finalSummary) return null;
 
+  const troubleshooting = (
+      <NoviceTroubleshootingFlow
+        finalSummary={finalSummary}
+        defaultOS={defaultOS}
+        defaultTerminalTarget={(() => {
+          const first = finalSummary.headline[0];
+          const ids = first ? conclusionRequestIds(finalSummary, first) : [];
+          const harRequest = harRequests?.find(item => ids.includes(item.id));
+          if (harRequest) return manualTargetFromUrl(harRequest.url);
+          const request = netlogRequests?.find(item => ids.includes(item.id));
+          return request ? manualTargetFromUrl(request.url) : undefined;
+        })()}
+        onRecordTextChange={handleRecordTextChange}
+        onOpenHarRequests={onOpenHarRequests}
+        onOpenNetlogEvidence={onOpenNetlogEvidence}
+        netlogWorkbench={netlogWorkbench}
+      />
+  );
+
   return (
+    <div ref={readingRef}>
     <Card
-      className="final-diagnosis-panel"
+      className={`final-diagnosis-panel${netlogWorkbench ? ' netlog-final-panel' : ''}`}
       style={{
         position: 'relative',
         overflow: 'hidden',
@@ -227,37 +286,46 @@ const FinalDiagnosisPanel: React.FC<FinalDiagnosisPanelProps> = ({
             {title || '网络问题处理'}
           </div>
           <div style={{ fontSize: 13, color: 'var(--text-secondary)', marginTop: 4, maxWidth: 760, lineHeight: 1.7 }}>
-            先按下面的一个步骤尝试恢复；完成后选择实际结果，产品会继续告诉你下一步。
+            {netlogWorkbench ? '先处理最重要的问题，做完再决定继续还是转交。'
+              : '先按下面的一个步骤尝试恢复；完成后选择实际结果，产品会继续告诉你下一步。'}
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start', flexWrap: 'wrap' }}>
-          <Button size="small" style={{ borderRadius: 999 }} icon={<FileTextOutlined />} onClick={handleCopy}>
+          <Button size="small" style={{ borderRadius: 999 }} icon={<FileTextOutlined />} onClick={() => void handleCopy()}>
             复制给 IT / 客服
           </Button>
           <Button size="small" onClick={() => openExportPreview({
             filename: 'diagnosis-handoff.txt',
             mime: 'text/plain;charset=utf-8',
             text: copyableText,
+            formatLabel: 'TXT',
+            scopeLabel: '当前诊断结果：IT / 客服交接摘要',
           })}>导出交接摘要</Button>
         </div>
       </div>
       {exportPreview}
 
-      {showCopyFallback && (
+      {copyFallbackText && (
         <div className="final-diagnosis-copy-fallback">
           <label htmlFor="diagnosis-copy-text">手动选择以下全文复制</label>
-          <textarea id="diagnosis-copy-text" readOnly value={copyableText} onFocus={event => event.currentTarget.select()} />
+          <textarea id="diagnosis-copy-text" readOnly value={copyFallbackText} onFocus={event => event.currentTarget.select()} />
         </div>
       )}
 
-      <NoviceTroubleshootingFlow
+      {netlogWorkbench && <NetlogProblemOverview summary={finalSummary} priorities={priorities}
+        onOpenRequests={onOpenHarRequests} onOpenEvidence={onOpenNetlogEvidence} requests={netlogRequests}
+        onCopyHandoff={handleCopy} onRecordTextChange={handleFocusedRecordChange} />}
+      {showTopProblems && !netlogWorkbench && <ReferenceConclusionContent
         finalSummary={finalSummary}
-        onRecordTextChange={handleRecordTextChange}
-        onOpenHarRequests={onOpenHarRequests}
-        onOpenNetlogEvidence={onOpenNetlogEvidence}
-      />
+        expandedConclusionIds={expandedConclusionIds}
+        setExpandedConclusionIds={setExpandedConclusionIds}
+        compact
+      />}
+      {troubleshooting}
 
       <Collapse
+        activeKey={sections}
+        onChange={keys => setSections(Array.isArray(keys) ? keys : [keys])}
         ghost
         bordered={false}
         style={{ marginTop: 14, background: 'var(--bg-surface)', borderRadius: 12, border: '1px solid var(--border-color)' }}
@@ -306,14 +374,18 @@ const FinalDiagnosisPanel: React.FC<FinalDiagnosisPanelProps> = ({
           finalSummary={finalSummary}
           expandedConclusionIds={expandedConclusionIds}
           setExpandedConclusionIds={setExpandedConclusionIds}
+          compact={hideReferenceConclusions}
         />
       )}
     </Card>
+    </div>
   );
 };
 
 export const FinalDiagnosisReferencePanel: React.FC<{ finalSummary?: FinalDiagnosisSummary }> = ({ finalSummary }) => {
-  const [expandedConclusionIds, setExpandedConclusionIds] = useState<string[]>([]);
+  const fallbackOwner = useRef({});
+  const owner = useDiagnosisReadingOwner(finalSummary ?? fallbackOwner.current);
+  const [expandedConclusionIds, setExpandedConclusionIds] = useFileViewState<string[]>(owner, 'reference-diagnosis', 'expanded', []);
 
   if (!finalSummary || finalSummary.headline.length === 0) return null;
 
@@ -337,18 +409,39 @@ const ReferenceConclusionContent: React.FC<{
   expandedConclusionIds: string[];
   setExpandedConclusionIds: React.Dispatch<React.SetStateAction<string[]>>;
   compact?: boolean;
-}> = ({ finalSummary, expandedConclusionIds, setExpandedConclusionIds, compact = false }) => (
+}> = ({ finalSummary, expandedConclusionIds, setExpandedConclusionIds, compact = false }) => {
+  const owner = useDiagnosisReadingOwner(finalSummary);
+  const view = compact ? 'headline-reading' : 'reference-reading';
+  const [all, setAll] = useFileViewState(owner, view, 'all', false);
+  const [query, setQuery] = useFileViewState(owner, view, 'query', '');
+  const [selectedId, setSelectedId] = useFileViewState<string | undefined>(owner, view, 'selected', undefined);
+  const triggerRef = useRef<HTMLElement>(null);
+  const matching = query.trim() ? finalSummary.headline.filter(item =>
+    [item.userFacingSummary, item.problem, item.reason, item.impact, ...item.keyEvidence.map(evidence => `${evidence.label} ${evidence.value}`)]
+      .join(' ').toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())) : finalSummary.headline;
+  const visible = all || query.trim() ? matching : matching.slice(0, 3);
+  const selected = finalSummary.expertCards.find(card => card.id === selectedId);
+  return (
   <>
     <div style={{ marginTop: compact ? 0 : 16, marginBottom: 10, display: 'flex', alignItems: 'center', gap: 8 }}>
       <InfoCircleOutlined style={{ color: '#0284c7' }} />
-      <span style={{ fontSize: 15, fontWeight: 800, color: 'var(--text-primary)' }}>关键结论（定位参考）</span>
+      <span style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-primary)' }}>关键结论（定位参考）</span>
       <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>用于说明判断依据，优先按最终诊断摘要中的行动清单操作</span>
     </div>
+    <div className="diagnosis-reading-controls">
+      <strong>{query.trim() ? `搜索结果 ${matching.length} 项` : '优先阅读前三项'}</strong>
+      <input aria-label="搜索全部结论" placeholder="搜索结论或证据" value={query} onChange={event => setQuery(event.target.value)} />
+      {query && <Button onClick={() => setQuery('')}>清除搜索</Button>}
+      {finalSummary.headline.length > 3 && !query.trim() && <Button onClick={() => setAll(value => !value)}>
+        {all ? '收起至前三项' : `展开全部 ${finalSummary.headline.length} 项结论`}
+      </Button>}
+    </div>
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-      {finalSummary.headline.map(conclusion => (
+      {visible.map(conclusion => (
+        <div key={conclusion.id}>
         <ConclusionCard
-          key={conclusion.id}
           conclusion={conclusion}
+          compact={compact}
           expanded={expandedConclusionIds.includes(conclusion.id)}
           onToggle={() => {
             setExpandedConclusionIds(prev =>
@@ -358,14 +451,28 @@ const ReferenceConclusionContent: React.FC<{
             );
           }}
         />
+        {conclusion.relatedCardIds.some(id => finalSummary.expertCards.some(card => card.id === id)) && (
+          <Button aria-label={`复核原始证据：${conclusion.userFacingSummary}`} onClick={event => {
+            triggerRef.current = event.currentTarget;
+            setSelectedId(conclusion.relatedCardIds.find(id => finalSummary.expertCards.some(card => card.id === id)));
+          }} ref={node => {
+            if (node && selectedId && conclusion.relatedCardIds.includes(selectedId)) triggerRef.current = node;
+          }}>复核原始证据</Button>
+        )}
+        </div>
       ))}
+      {query.trim() && matching.length === 0 && <p role="status">全部结论中没有匹配项；此结果不代表原始文件无问题。</p>}
     </div>
 
-    {finalSummary.rootCauseClusters.length > 0 && (
+    {!compact && finalSummary.rootCauseClusters.length > 0 && (
       <RootCauseClusterPanel clusters={finalSummary.rootCauseClusters.slice(0, 6)} />
     )}
+    <WorkbenchDetail open={!!selected} onClose={() => setSelectedId(undefined)} triggerRef={triggerRef}>
+      {selected && <DiagnosticCard card={selected} />}
+    </WorkbenchDetail>
   </>
-);
+  );
+};
 
 function statusText(status: FinalDiagnosisSummary['status']): string {
   if (status === 'has-conclusion') return '已有可执行结论';
@@ -393,9 +500,10 @@ function statusBg(status: FinalDiagnosisSummary['status']): string {
 
 const ConclusionCard: React.FC<{
   conclusion: FinalConclusion;
+  compact?: boolean;
   expanded: boolean;
   onToggle: () => void;
-}> = ({ conclusion, expanded, onToggle }) => {
+}> = ({ conclusion, expanded, onToggle, compact = false }) => {
   const config = kindConfig[conclusion.kind];
   return (
     <div
@@ -422,16 +530,16 @@ const ConclusionCard: React.FC<{
                 置信度 {conclusion.confidenceText}
               </Tag>
             </div>
-            <div style={{ fontSize: 16, fontWeight: 800, color: 'var(--text-primary)', lineHeight: 1.45 }}>
+            <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--text-primary)', lineHeight: 1.45 }}>
               {conclusion.userFacingSummary}
             </div>
-            <div style={{ marginTop: 8, fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.7 }}>
+            {(!compact || expanded) && <div style={{ marginTop: 8, fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.7 }}>
               <strong style={{ color: 'var(--text-primary)' }}>问题是什么：</strong>{conclusion.problem}
-            </div>
+            </div>}
             <div style={{ marginTop: 4, fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.7 }}>
               <strong style={{ color: 'var(--text-primary)' }}>影响范围：</strong>{conclusion.impact}
             </div>
-            {conclusion.primaryAction && (
+            {conclusion.primaryAction && (!compact || expanded) && (
               <div
                 className="final-diagnosis-primary-action"
                 style={{

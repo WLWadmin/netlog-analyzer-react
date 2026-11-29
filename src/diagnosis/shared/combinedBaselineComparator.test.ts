@@ -127,6 +127,18 @@ function summary(clusterCount: number, topTitle: string): FinalDiagnosisSummary 
 }
 
 describe('combinedBaselineComparator', () => {
+  it('WP09 detects changed conclusion semantics within the same category and kind', () => {
+    const baseline = summary(1, 'DNS 请求失败');
+    const current = summary(1, 'DNS 配置变化，仅为背景线索');
+    const cards = compareCombinedBaselines(
+      { har: har(['/a']), netlog: netlog(['/a']), finalSummary: baseline },
+      { har: har(['/a']), netlog: netlog(['/a']), finalSummary: current },
+    );
+    const changed = cards.find(card => card.id === 'combined-baseline-new-top-conclusions');
+    expect(changed).toBeDefined();
+    expect(changed?.evidence[0].value).toContain('DNS 配置变化');
+    expect(changed?.limitations?.join(' ')).toContain('需要回到两侧证据确认');
+  });
   it('does not infer zero episodes or no regression from absent final summaries', () => {
     const input = { har: har(['/a']), netlog: netlog(['/a']) };
     const cards = compareCombinedBaselines(input, input);

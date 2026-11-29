@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useEffect, useState, useMemo } from 'react';
 import { Alert, Card, Table, Tag, Modal, Descriptions, Row, Col, Button, Segmented } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
@@ -17,6 +17,8 @@ import { SLOW_REQUEST_MS, TOP_PREVIEW_COUNT, TOP_WATERFALL_COUNT } from '../../c
 import { CHART_COLORS } from '../../constants/chartColors';
 import { StatusTag } from '../../components/shared/StatusTag';
 import { useNavigation } from '../../contexts/NavigationContext';
+import { describeRequestOutcome } from '../../parsers/netlog/requestOutcome';
+import { getFileIdentity } from '../../contexts/fileIdentity';
 
 interface PerformanceTabProps {
   result: AnalysisResult;
@@ -35,6 +37,20 @@ const PHASE_COLORS: Record<string, string> = CHART_COLORS.phases;
 
 function buildRequestVisualKey(req: URLRequest, index?: number) {
   return `${req.id}-${req.startTime}-${req.endTime || req.startTime + (req.duration || 0)}-${index ?? 0}`;
+}
+
+function hasRecordedDuration(req: URLRequest): req is URLRequest & { duration: number } {
+  return typeof req.duration === 'number'
+    && Number.isFinite(req.duration)
+    && req.duration >= 0
+    && Number.isFinite(req.startTime) && req.endTime !== undefined
+    && Number.isFinite(req.endTime) && req.duration === req.endTime - req.startTime;
+}
+
+function recordedPhases(req: URLRequest) {
+  return Object.entries(req.timeline).filter(([, info]) => info
+    && Number.isFinite(info.start) && Number.isFinite(info.end) && info.end >= info.start
+    && Number.isFinite(info.duration) && info.duration >= 0);
 }
 
 // 提取为独立组件，避免每次渲染重复计算 phaseChartData
@@ -115,10 +131,19 @@ interface BottleneckRank {
 }
 
 const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
-  const [selectedReq, setSelectedReq] = useState<any>(null);
+  const [selectedReq, setSelectedReq] = useState<URLRequest | null>(null);
   const [displayMode, setDisplayMode] = useState<'auto' | 'absolute' | 'relative'>('auto');
   const { navigateTo } = useNavigation();
-  const completedReqs = result.urlRequests.filter(q => q.duration);
+  // A stored duration alone is not a lifetime endpoint. Rank only observed
+  // endpoints, deriving totals from their actual interval.
+  const completedReqs = useMemo(() => result.urlRequests
+    .filter(req => Number.isFinite(req.startTime) && req.endTime !== undefined
+      && Number.isFinite(req.endTime) && req.endTime >= req.startTime)
+    .map(req => ({ ...req, duration: req.endTime! - req.startTime })), [result.urlRequests]);
+
+  useEffect(() => {
+    setSelectedReq(null);
+  }, [result]);
 
   // Single-pass: collect durations, phase stats, and waterfall range
   const { phaseStats, stats } = useMemo(() => {
@@ -134,9 +159,11 @@ const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
       if (d < minD) minD = d;
       if (d > maxD) maxD = d;
       totalD += d;
-
-      for (const [phase, info] of Object.entries(req.timeline)) {
-        if (info) pStats[phase].push(info.duration);
+    }
+    // Independently paired operations remain measurable without REQUEST_ALIVE END.
+    for (const req of result.urlRequests) {
+      for (const [phase, info] of recordedPhases(req)) {
+        if (info && pStats[phase]) pStats[phase].push(info.duration);
       }
     }
 
@@ -151,7 +178,7 @@ const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
         max: maxD,
       },
     };
-  }, [completedReqs]);
+  }, [completedReqs, result.urlRequests]);
 
   // ===== 新增：Host 维度聚合 =====
   const hostPerf = useMemo<HostPerf[]>(() => {
@@ -220,7 +247,7 @@ const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
       const vals = phaseStats[phase];
       if (!vals || vals.length === 0) continue;
       const sorted = [...vals].sort((a, b) => a - b);
-      const affected = completedReqs.filter(req => {
+      const affected = result.urlRequests.filter(req => {
         const info = req.timeline[phase];
         return info && info.duration > 0;
       }).length;
@@ -235,12 +262,12 @@ const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
       });
     }
     return ranks.sort((a, b) => b.totalDuration - a.totalDuration);
-  }, [phaseStats, completedReqs]);
+  }, [phaseStats, result.urlRequests]);
 
   // ===== 新增：成功 vs 失败耗时对比 =====
   const successFailCompare = useMemo(() => {
-    const success = completedReqs.filter(r => !r.error && r.status !== 'error');
-    const failed = completedReqs.filter(r => r.error || r.status === 'error');
+    const success = completedReqs.filter(r => r.outcome?.state === 'succeeded');
+    const failed = completedReqs.filter(r => r.outcome?.state === 'failed');
     const successDurations = success.map(r => r.duration || 0).sort((a, b) => a - b);
     const failedDurations = failed.map(r => r.duration || 0).sort((a, b) => a - b);
     return {
@@ -269,9 +296,9 @@ const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
       const pt = { startTime: req.startTime, duration: req.duration || 0, originalTime: req.startTime };
       if (req.startTime < minTime) minTime = req.startTime;
       if (req.startTime > maxTime) maxTime = req.startTime;
-      if (req.error || req.status === 'error') {
+      if (req.outcome?.state === 'failed') {
         failedPts.push(pt);
-      } else {
+      } else if (req.outcome?.state === 'succeeded') {
         successPts.push(pt);
       }
     }
@@ -329,26 +356,36 @@ const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
 
   // Waterfall chart data: top 30 requests by duration
   const waterfallReqs = useMemo(() => {
-    return [...completedReqs]
-      .sort((a, b) => (b.duration || 0) - (a.duration || 0))
+    const completedIds = new Set(completedReqs.map(req => req.id));
+    const ranked: URLRequest[] = [
+      ...[...completedReqs].sort((a, b) => b.duration - a.duration),
+      ...result.urlRequests.filter(req => !completedIds.has(req.id) && recordedPhases(req).length > 0),
+    ];
+    return ranked
       .slice(0, TOP_WATERFALL_COUNT)
       .map((req, index) => ({ ...req, visualKey: buildRequestVisualKey(req, index) }));
-  }, [completedReqs]);
+  }, [completedReqs, result.urlRequests]);
   let wfMinStart = Infinity;
   let wfMaxEnd = 0;
   for (const req of waterfallReqs) {
-    if (req.startTime < wfMinStart) wfMinStart = req.startTime;
-    const end = req.endTime || req.startTime;
-    if (end > wfMaxEnd) wfMaxEnd = end;
+    if (hasRecordedDuration(req) && req.endTime !== undefined) {
+      wfMinStart = Math.min(wfMinStart, req.startTime);
+      wfMaxEnd = Math.max(wfMaxEnd, req.endTime);
+    }
+    for (const [, info] of recordedPhases(req)) {
+      if (!info) continue;
+      wfMinStart = Math.min(wfMinStart, info.start);
+      wfMaxEnd = Math.max(wfMaxEnd, info.end);
+    }
   }
   const wfRange = wfMaxEnd - wfMinStart || 1;
 
   const slowRequestsWithKeys = useMemo(() => {
-    return result.slowRequests.map((record, index) => ({
+    return completedReqs.filter(req => req.duration > SLOW_REQUEST_MS).map((record, index) => ({
       ...record,
       visualKey: buildRequestVisualKey(record, index),
     }));
-  }, [result.slowRequests]);
+  }, [completedReqs]);
 
   const hostColumns: ColumnsType<HostPerf> = [
     { title: '域名', dataIndex: 'host', key: 'host', ellipsis: true },
@@ -378,7 +415,7 @@ const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
       </div>
     )},
     { title: '影响请求数', dataIndex: 'affectedRequests', key: 'affected', width: 110, align: 'right', render: (v: number) => (
-      <span>{v} / {completedReqs.length} ({((v / completedReqs.length) * 100).toFixed(0)}%)</span>
+      <span>{v} / {result.urlRequests.length} ({((v / result.urlRequests.length) * 100).toFixed(0)}%)</span>
     )},
     { title: '平均耗时', dataIndex: 'avgDuration', key: 'avg', width: 100, align: 'right', render: (v: number) => <span style={{ fontFamily: 'var(--font-mono)' }}>{formatDuration(v)}</span> },
     { title: '最大耗时', dataIndex: 'maxDuration', key: 'max', width: 100, align: 'right', render: (v: number) => <span style={{ fontFamily: 'var(--font-mono)' }}>{formatDuration(v)}</span> },
@@ -460,9 +497,18 @@ const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
       ),
     },
   ];
+  const selectedPhases = selectedReq ? recordedPhases(selectedReq) : [];
+  const selectedStart = selectedReq && hasRecordedDuration(selectedReq) ? selectedReq.startTime
+    : Math.min(...selectedPhases.map(([, info]) => info!.start));
+  const selectedEnd = Math.max(selectedReq && hasRecordedDuration(selectedReq) ? selectedReq.endTime! : -Infinity,
+    ...selectedPhases.map(([, info]) => info!.end));
+  const selectedSpan = selectedEnd - selectedStart;
 
   return (
     <>
+      {result.urlRequests.some(req => req.evidenceLimitations?.length) && <Alert type="warning" style={{ marginBottom: 12 }}
+        message="请求推断受限"
+        description="存在隔离事件；可复核的请求终点和阶段窗口保留，归属与最终结果未知的请求不计为成功或恢复。" />}
       <Card title={<span><BarChartOutlined /> 请求耗时统计</span>} style={{ marginBottom: 16, background: 'var(--bg-elevated)', borderColor: 'var(--border-color)' }}>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: 16, marginBottom: 20 }}>
           {[
@@ -475,7 +521,7 @@ const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
           ].map(s => (
             <div key={s.label} style={{ textAlign: 'center', padding: 14, background: 'var(--bg-surface)', borderRadius: 12 }}>
               <div style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 6 }}>{s.label}</div>
-              <div style={{ fontSize: 22, fontWeight: 700, color: s.label === '最大值' ? CHART_COLORS.semantic.error : s.label === '平均值' ? CHART_COLORS.semantic.warning : CHART_COLORS.semantic.info, fontFamily: "'SF Mono', 'Fira Code', 'Cascadia Code', monospace" }}>{s.value}</div>
+              <div style={{ fontSize: 22, fontWeight: 700, color: s.label === '最大值' ? CHART_COLORS.semantic.error : s.label === '平均值' ? CHART_COLORS.semantic.warning : CHART_COLORS.semantic.info, fontFamily: "'SF Mono', 'Fira Code', 'Cascadia Code', monospace" }}>{completedReqs.length ? s.value : '未记录'}</div>
             </div>
           ))}
         </div>
@@ -738,19 +784,24 @@ const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
       <Card
         title={
           <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <AreaChartOutlined /> 请求耗时瀑布图 (Top {TOP_WATERFALL_COUNT})
+            <AreaChartOutlined /> 请求生命周期瀑布图 (Top {TOP_WATERFALL_COUNT})
             <Tag color="blue" style={{ fontSize: 11, marginBottom: 0 }}>Top {TOP_WATERFALL_COUNT} 预览</Tag>
           </span>
         }
         extra={
-          completedReqs.length > TOP_WATERFALL_COUNT && (
-            <Button size="small" type="link" onClick={() => navigateTo({ tab: 'events' })}>
-              查看全部 {completedReqs.length} 条
-            </Button>
-          )
+          <Button size="small" type="link" onClick={() => navigateTo({ tab: 'requests', fileType: 'netlog', targetFile: getFileIdentity(result) })}>
+            查看全部请求
+          </Button>
         }
         style={{ marginBottom: 16, background: 'var(--bg-elevated)', borderColor: 'var(--border-color)' }}
       >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="总生命周期与内部操作分别读取"
+          description="总条只使用请求生命周期终点；DNS、TCP、TLS、发送等内部操作只使用同 source.id 与同事件类型的 BEGIN/END 配对。阶段可能重叠，不能相加为总耗时。"
+        />
         <div style={{ overflowX: 'auto' }}>
           {waterfallReqs.map((req, i) => {
             const left = ((req.startTime - wfMinStart) / wfRange) * 100;
@@ -759,6 +810,9 @@ const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
               <div
                 key={req.visualKey || buildRequestVisualKey(req, i)}
                 className="waterfall-row"
+                role="button"
+                tabIndex={0}
+                aria-label={`打开请求 #${req.id} 生命周期详情`}
                 style={{
                   display: 'flex',
                   alignItems: 'center',
@@ -769,6 +823,11 @@ const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
                   transition: 'background 0.15s ease',
                 }}
                 onClick={() => setSelectedReq(req)}
+                onKeyDown={event => {
+                  if (event.key !== 'Enter' && event.key !== ' ') return;
+                  event.preventDefault();
+                  setSelectedReq(req);
+                }}
               >
                 <div
                   style={{
@@ -785,7 +844,7 @@ const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
                 </div>
                 <div style={{ flex: 1, position: 'relative', height: 20, background: 'var(--bg-base)', borderRadius: 4 }}>
                   {/* Total duration bar */}
-                  <div
+                  {hasRecordedDuration(req) && req.endTime !== undefined && <div
                     style={{
                       position: 'absolute',
                       left: `${left}%`,
@@ -795,9 +854,9 @@ const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
                       borderRadius: 4,
                       border: '1px solid rgba(74, 158, 255, 0.3)',
                     }}
-                  />
+                  />}
                   {/* Phase breakdown */}
-                  {Object.entries(req.timeline).map(([phase, info], phaseIndex) => {
+                  {recordedPhases(req).map(([phase, info], phaseIndex) => {
                     if (!info) return null;
                     const pLeft = ((info.start - wfMinStart) / wfRange) * 100;
                     const pWidth = ((info.end - info.start) / wfRange) * 100;
@@ -819,7 +878,7 @@ const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
                   })}
                 </div>
                 <div style={{ width: 70, textAlign: 'right', fontSize: 12, color: 'var(--text-primary)', paddingLeft: 8, flexShrink: 0 }}>
-                  {formatDuration(req.duration || 0)}
+                  {hasRecordedDuration(req) && req.endTime !== undefined ? formatDuration(req.duration) : '总耗时未知'}
                 </div>
               </div>
             );
@@ -851,7 +910,7 @@ const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
 
       {/* Detail Modal */}
       <Modal
-        title="请求各阶段耗时详情"
+        title="请求生命周期与内部操作详情"
         open={!!selectedReq}
         onCancel={() => setSelectedReq(null)}
         footer={null}
@@ -867,27 +926,32 @@ const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
               <Descriptions.Item label="方法">
                 <Tag color="blue">{selectedReq.method}</Tag>
               </Descriptions.Item>
-              <Descriptions.Item label="总耗时">
-                <span style={{ color: '#f87171', fontWeight: 600 }}>{formatDuration(selectedReq.duration || 0)}</span>
+              <Descriptions.Item label="请求总生命周期">
+                <span style={{ color: 'var(--color-error)', fontWeight: 600 }}>
+                  {hasRecordedDuration(selectedReq) ? formatDuration(selectedReq.duration) : '未记录'}
+                </span>
               </Descriptions.Item>
               <Descriptions.Item label="状态">
-                <StatusTag status={selectedReq.status} statusCode={selectedReq.statusCode}>
-                  {selectedReq.status === 'error' ? '失败' : (selectedReq.statusCode || 'OK')}
+                <StatusTag status={selectedReq.outcome?.state === 'failed' ? 'error' : undefined} statusCode={selectedReq.statusCode}>
+                  {selectedReq.statusCode || describeRequestOutcome(selectedReq).label}
                 </StatusTag>
               </Descriptions.Item>
             </Descriptions>
 
-            <h4 style={{ color: 'var(--text-primary)', marginBottom: 12, fontSize: 14 }}>各阶段耗时分解</h4>
-            {Object.entries(selectedReq.timeline).map(([phase, info]: [string, any], phaseIndex) => {
+            <h4 style={{ color: 'var(--text-primary)', marginBottom: 4, fontSize: 14 }}>内部操作与已知窗口</h4>
+            <div style={{ color: 'var(--text-muted)', marginBottom: 12, fontSize: 12 }}>
+              阶段条不是串行分解；重叠窗口不可求和，缺失边界不会补成 0ms。
+            </div>
+            {selectedPhases.map(([phase, info], phaseIndex) => {
               if (!info) return null;
-              const total = selectedReq.duration || 1;
-              const pct = (info.duration / total) * 100;
+              const total = hasRecordedDuration(selectedReq) && selectedReq.duration > 0 ? selectedReq.duration : undefined;
+              const pct = (info.duration / (total ?? (selectedSpan || 1))) * 100;
               return (
                 <div key={`${selectedReq.id}-${phase}-${phaseIndex}-${info.start}-${info.end}-detail`} style={{ marginBottom: 10 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
                     <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>{PHASE_NAMES[phase]}</span>
                     <span style={{ fontSize: 13, color: 'var(--text-primary)', fontWeight: 600 }}>
-                      {formatDuration(info.duration)} ({pct.toFixed(1)}%)
+                      {formatDuration(info.duration)}{total !== undefined ? ` (${pct.toFixed(1)}%)` : ''}
                     </span>
                   </div>
                   <div style={{ height: 8, background: 'var(--bg-base)', borderRadius: 4, overflow: 'hidden' }}>
@@ -908,12 +972,10 @@ const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
             <div style={{ marginTop: 20, padding: 12, background: 'var(--bg-base)', borderRadius: 8 }}>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 8 }}>时间线视图</div>
               <div style={{ position: 'relative', height: 32, background: 'var(--bg-surface)', borderRadius: 4 }}>
-                {Object.entries(selectedReq.timeline).map(([phase, info]: [string, any], phaseIndex) => {
+                {selectedPhases.map(([phase, info], phaseIndex) => {
                   if (!info) return null;
-                  const reqStart = selectedReq.startTime;
-                  const reqEnd = selectedReq.endTime || reqStart + (selectedReq.duration || 0);
-                  const range = reqEnd - reqStart || 1;
-                  const left = ((info.start - reqStart) / range) * 100;
+                  const range = selectedSpan || 1;
+                  const left = ((info.start - selectedStart) / range) * 100;
                   const width = ((info.end - info.start) / range) * 100;
                   return (
                     <div
@@ -932,10 +994,10 @@ const PerformanceTab: React.FC<PerformanceTabProps> = ({ result }) => {
                   );
                 })}
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 11, color: 'var(--text-disabled)' }}>
+              {Number.isFinite(selectedSpan) && <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 11, color: 'var(--text-disabled)' }}>
                 <span>0ms</span>
-                <span>{formatDuration(selectedReq.duration || 0)}</span>
-              </div>
+                <span>{formatDuration(selectedSpan)}{hasRecordedDuration(selectedReq) ? '' : '（已知阶段窗口）'}</span>
+              </div>}
             </div>
           </div>
         )}

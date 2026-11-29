@@ -40,8 +40,11 @@ it.each(['', 'body -> null | ', 'body -> | ', 'body -> {} | ', 'body -> [] | '])
   'retains parser-recorded Body states and exact optional fields: %s', tail => {
     const values = parseLogFile(line(undefined, tail)).entries;
     const value = values[0];
+    const { lineNumber, ...legacy } = value;
     const exported = JSON.parse(buildLogEntriesJson(values)).entries[0];
-    expect(exported).toEqual(JSON.parse(JSON.stringify(value)));
+    expect(exported).toEqual(JSON.parse(JSON.stringify(legacy)));
+    expect(lineNumber).toBe(1);
+    expect(exported).not.toHaveProperty('lineNumber');
     expect(Object.prototype.hasOwnProperty.call(exported, 'body')).toBe(value.body !== undefined);
     expect(Object.prototype.hasOwnProperty.call(exported, 'bodyRaw')).toBe(value.bodyRaw !== undefined);
   },
@@ -69,7 +72,7 @@ it.each(['2026-11-11 00:00:01', '2026/11/11 00:00:01.123',
   },
 );
 
-it('keeps exact pre-P0-A JSON serialization including order, null and omitted fields', () => {
+it('keeps exact JSON order, null and omissions without exporting internal Go physical line numbers', () => {
   const go = entries();
   const result = netlog();
   result.proxyInfo.proxySettings = null;
@@ -77,15 +80,19 @@ it('keeps exact pre-P0-A JSON serialization including order, null and omitted fi
     id: 1, url: 'https://example.test/api', method: 'GET', startTime: 0, duration: 0,
     error: -106, events: [], timeline: { wait: { start: -1, end: 0, duration: 1 } },
   });
-  expect(buildLogEntriesJson(go, generatedAt)).toBe(JSON.stringify({
-    exportTime: generatedAt.toISOString(), total: go.length, entries: go.map(e => ({
-      id: e.id, timestamp: e.timestamp, timestampMs: e.timestampMs, worker: e.worker,
-      level: e.level, method: e.method, url: e.url, domain: e.domain, path: e.path,
-      status: e.status, statusCode: e.statusCode, statusText: e.statusText,
-      duration: e.duration, durationText: e.durationText, friendlyName: e.friendlyName,
-      headers: e.headers, body: e.body, bodyRaw: e.bodyRaw, rawLine: e.rawLine,
-    })),
-  }, null, 2));
+  for (const values of [go, go.map(({ lineNumber, ...entry }) => entry)]) {
+    expect(buildLogEntriesJson(values, generatedAt)).toBe(JSON.stringify({
+      exportTime: generatedAt.toISOString(), total: values.length, entries: values.map(e => ({
+        id: e.id,
+        timestamp: e.timestamp, timestampMs: e.timestampMs, worker: e.worker,
+        level: e.level, method: e.method, url: e.url, domain: e.domain, path: e.path,
+        status: e.status, statusCode: e.statusCode, statusText: e.statusText,
+        duration: e.duration, durationText: e.durationText, friendlyName: e.friendlyName,
+        headers: e.headers, body: e.body, bodyRaw: e.bodyRaw, rawLine: e.rawLine,
+      })),
+    }, null, 2));
+  }
+  expect(go[0].lineNumber).toBe(1);
   expect(buildNetlogJsonExport(result, generatedAt)).toBe(JSON.stringify({
     exportTime: generatedAt.toISOString(),
     overview: { totalEvents: result.totalEvents, uniqueSources: result.uniqueSources,

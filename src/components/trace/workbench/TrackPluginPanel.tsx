@@ -21,6 +21,7 @@ export interface TrackPluginOverlay {
   pluginId: string;
   label: string;
   trackId: `plugin:${string}`;
+  range: { startUs: number; endUs: number };
   events: WorkbenchProjectedPluginEventDto[];
   visible: boolean;
   truncated: boolean;
@@ -47,6 +48,7 @@ function overlayFromResponse(
     pluginId: response.plugin.pluginId,
     label: response.plugin.label,
     trackId: response.plugin.trackId,
+    range: response.range,
     events: response.projectedEvents,
     visible,
     truncated: response.truncation.truncated,

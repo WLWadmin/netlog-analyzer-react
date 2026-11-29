@@ -40,8 +40,18 @@ function isSource(value: unknown): boolean {
     && isString(value.fingerprint);
 }
 
+function isOperation(value: unknown): boolean {
+  return isRecord(value)
+    && hasOnlyKeys(value, ['requestId', 'sourceToken', 'sessionId', 'sessionRevision'])
+    && isString(value.requestId) && isString(value.sourceToken) && isString(value.sessionId)
+    && Number.isSafeInteger(value.sessionRevision) && Number(value.sessionRevision) > 0;
+}
+
 export function isTraceWorkerRequest(value: unknown): value is TraceWorkerRequest {
   if (!isRecord(value) || !isString(value.type) || !isString(value.taskId)) return false;
+  if (value.type === 'commit-workbench-source' || value.type === 'cancel-workbench-source') {
+    return hasOnlyKeys(value, ['type', 'taskId', 'operation']) && isOperation(value.operation);
+  }
   if (value.type === 'cancel-trace-task') {
     return hasOnlyKeys(value, ['type', 'taskId']);
   }
@@ -86,6 +96,9 @@ export function isTraceWorkerRequest(value: unknown): value is TraceWorkerReques
 export function isTraceWorkerResponse(value: unknown): value is TraceWorkerResponse {
   if (!isRecord(value) || !isString(value.type) || !isString(value.taskId)) return false;
   switch (value.type) {
+    case 'workbench-source-ready':
+    case 'workbench-source-settled':
+      return hasOnlyKeys(value, ['type', 'taskId', 'operation']) && isOperation(value.operation);
     case 'trace-progress':
       return isRecord(value.progress)
         && typeof value.progress.phase === 'string'

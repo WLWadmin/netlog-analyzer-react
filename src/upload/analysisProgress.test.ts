@@ -33,7 +33,7 @@ describe('analysis progress contract', () => {
     expect(progressRatio(progress)).toBe(0.2);
   });
 
-  it('starts an active workflow at one percent instead of an uninformative spinner', () => {
+  it('does not invent completion before the first phase reports work', () => {
     const progress = buildAnalysisProgress({
       taskId: 'task-1',
       phase: 'container-check',
@@ -45,7 +45,7 @@ describe('analysis progress contract', () => {
       updatedAt: 2,
     });
 
-    expect(progressRatio(progress)).toBe(0.01);
+    expect(progressRatio(progress)).toBe(0);
   });
 
   it('combines measured phase work with the completed workflow share', () => {

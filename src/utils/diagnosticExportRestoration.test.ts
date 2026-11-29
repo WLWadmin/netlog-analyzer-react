@@ -34,7 +34,9 @@ it('exports original Go fields and raw TXT, retaining IDs across selection', () 
   ].join('\n')).entries;
   expect(entries).toHaveLength(2);
   for (const selection of [entries, [...entries].reverse(), entries.slice(1), entries.filter(e => e.id === entries[0].id)]) {
-    expect(JSON.parse(buildLogEntriesJson(selection)).entries).toEqual(JSON.parse(JSON.stringify(selection)));
+    expect(JSON.parse(buildLogEntriesJson(selection)).entries)
+      .toEqual(JSON.parse(JSON.stringify(selection.map(({ lineNumber, ...legacy }) => legacy))));
     expect(buildLogEntriesText(selection)).toBe(selection.map(e => e.rawLine).join('\n'));
   }
+  expect(entries.map(entry => [entry.id, entry.lineNumber])).toEqual([['entry-2', 2], ['entry-1', 1]]);
 });

@@ -290,7 +290,10 @@ function dedupeActions(actions: KnowledgeAction[]): KnowledgeAction[] {
   return result;
 }
 
-export function buildNetErrorKnowledgeActionGroups(cards: DiagnosticCard[]): ActionGroup[] {
+export function buildNetErrorKnowledgeActionGroups(
+  cards: DiagnosticCard[],
+  { allowProxyComparison = true }: { allowProxyComparison?: boolean } = {},
+): ActionGroup[] {
   const ctx = createContext(cards);
   const actions: KnowledgeAction[] = [];
 
@@ -302,6 +305,7 @@ export function buildNetErrorKnowledgeActionGroups(cards: DiagnosticCard[]): Act
 
   const grouped = new Map<DiagnosticRole, KnowledgeAction[]>();
   dedupeActions(actions).forEach(item => {
+    if (!allowProxyComparison && item.id === `${ctx.sourceCardId}-proxy-compare`) return;
     const list = grouped.get(item.role) || [];
     list.push(item);
     grouped.set(item.role, list);

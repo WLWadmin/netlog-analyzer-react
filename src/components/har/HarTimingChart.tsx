@@ -20,18 +20,24 @@ interface RowPosition {
   width: number;
 }
 
+function timingRowLabel(row: TimingRow, phase?: ReturnType<typeof normalizeHarTiming>['phases'][number]): string {
+  return row.key === 'tcp' && phase?.attributionAvailable === false
+    ? 'Initial connection (unsplit)'
+    : row.label;
+}
+
 const TIMING_ROWS: TimingRow[] = [
-  { group: 'Resource Scheduling', key: 'queueing', label: 'Queueing', help: 'Chrome 记录的浏览器排队/连接槽调度', color: '#94a3b8' },
-  { group: 'Connection Start', key: 'stalled', label: 'Stalled / Blocked', help: 'HAR blocked 总量中无法归入 Queueing/Proxy 的部分', color: '#64748b' },
-  { group: 'Connection Start', key: 'proxy', label: 'Proxy negotiation', help: 'Chrome 记录的代理协商耗时', color: '#9ca3af' },
-  { group: 'Connection Start', key: 'dns', label: 'DNS Lookup', help: '域名解析', color: '#60a5fa' },
-  { group: 'Connection Start', key: 'tcp', label: 'Initial connection (TCP)', help: 'TCP 建连；当 HAR 同时有 connect 和 ssl 时，TCP = connect - ssl', color: '#fb923c' },
-  { group: 'Connection Start', key: 'ssl', label: 'SSL', help: 'TLS 握手；HAR 中 ssl 已包含在 connect 内，不会重复加入总耗时', color: '#a855f7' },
-  { group: 'Service Worker', key: 'service-worker-preparation', label: 'ServiceWorker Preparation', help: 'Service Worker 准备阶段，可能与标准 timing 重叠', color: '#14b8a6' },
-  { group: 'Service Worker', key: 'service-worker-request', label: 'Request to ServiceWorker', help: '请求交给 Service Worker 的阶段，可能与标准 timing 重叠', color: '#0d9488' },
-  { group: 'Request / Response', key: 'send', label: 'Request sent', help: '发送请求', color: '#7dd3fc' },
-  { group: 'Request / Response', key: 'wait', label: 'Waiting for response', help: '从请求发送完成到响应开始的浏览器侧等待时间，不能单独确认服务端内部瓶颈', color: '#4ade80' },
-  { group: 'Request / Response', key: 'receive', label: 'Content Download', help: '下载响应内容', color: '#16a34a' },
+  { group: 'Resource Scheduling', key: 'queueing', label: 'Queueing', help: 'Chrome 记录的浏览器排队/连接槽调度', color: 'var(--text-muted)' },
+  { group: 'Connection Start', key: 'stalled', label: 'Stalled / Blocked', help: 'HAR blocked 总量中无法归入 Queueing/Proxy 的部分', color: 'var(--text-secondary)' },
+  { group: 'Connection Start', key: 'proxy', label: 'Proxy negotiation', help: 'Chrome 记录的代理协商耗时', color: 'var(--border-light)' },
+  { group: 'Connection Start', key: 'dns', label: 'DNS Lookup', help: '域名解析', color: 'var(--color-info)' },
+  { group: 'Connection Start', key: 'tcp', label: 'Initial connection (TCP)', help: 'TCP 建连；当 HAR 同时有 connect 和 ssl 时，TCP = connect - ssl', color: 'var(--accent-orange)' },
+  { group: 'Connection Start', key: 'ssl', label: 'SSL', help: 'TLS 握手；HAR 中 ssl 已包含在 connect 内，不会重复加入总耗时', color: 'var(--accent-purple)' },
+  { group: 'Service Worker', key: 'service-worker-preparation', label: 'ServiceWorker Preparation', help: 'Service Worker 准备阶段，可能与标准 timing 重叠', color: 'var(--accent-cyan)' },
+  { group: 'Service Worker', key: 'service-worker-request', label: 'Request to ServiceWorker', help: '请求交给 Service Worker 的阶段，可能与标准 timing 重叠', color: 'var(--accent-cyan)' },
+  { group: 'Request / Response', key: 'send', label: 'Request sent', help: '发送请求', color: 'var(--color-info)' },
+  { group: 'Request / Response', key: 'wait', label: 'Waiting for response', help: '从请求发送完成到响应开始的浏览器侧等待时间，不能单独确认服务端内部瓶颈', color: 'var(--color-success)' },
+  { group: 'Request / Response', key: 'receive', label: 'Content Download', help: '下载响应内容', color: 'var(--color-primary)' },
 ];
 
 function buildPositions(rows: TimingRow[], timing: ReturnType<typeof normalizeHarTiming>, denom: number): Map<HarDisplayTimingPhaseKey, RowPosition> {
@@ -71,12 +77,15 @@ const HarTimingChart: React.FC<HarTimingChartProps> = ({ entry }) => {
   const positions = buildPositions(TIMING_ROWS, normalized, denom);
   const phaseByKey = new Map(normalized.phases.map(phase => [phase.key, phase]));
   const primary = TIMING_ROWS
-    .map(row => ({ row, duration: phaseByKey.get(row.key)?.durationMs || 0 }))
+    .map(row => {
+      const phase = phaseByKey.get(row.key);
+      return { row, label: timingRowLabel(row, phase), duration: phase?.durationMs || 0 };
+    })
     .filter(item => item.duration > 0)
     .sort((a, b) => b.duration - a.duration)[0];
   const primaryPercent = primary ? Math.round((primary.duration / denom) * 100) : 0;
   const queueing = phaseByKey.get('queueing');
-  const queueingAvailable = Boolean(queueing);
+  const queueingAvailable = Boolean(queueing?.available);
   const requestSent = phaseByKey.get('send');
   const requestStartedAvailable = Boolean(requestSent?.available && requestSent.positionAvailable !== false);
   const requestStarted = requestSent?.startOffsetMs || 0;
@@ -86,7 +95,7 @@ const HarTimingChart: React.FC<HarTimingChartProps> = ({ entry }) => {
   const hasRecordedTiming = normalized.phases.some(phase => phase.available);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+    <section aria-label="HAR 请求 Timing 明细" style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
       {!completeness.complete && (
         <div role="note" style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
           <strong>{normalized.contradictory ? 'Timing 数据矛盾：' : 'Timing 不完整：'}</strong>
@@ -111,7 +120,7 @@ const HarTimingChart: React.FC<HarTimingChartProps> = ({ entry }) => {
         {!completeness.complete ? '仅展示已记录的阶段耗时，无法完整判断耗时分布。' : primary ? (
           <>
             主要耗时：
-            <strong style={{ color: 'var(--text-primary)' }}> {primary.row.label} {formatHarTime(primary.duration)}</strong>
+            <strong style={{ color: 'var(--text-primary)' }}> {primary.label} {formatHarTime(primary.duration)}</strong>
             ，约占总耗时 {primaryPercent}%。
           </>
         ) : (
@@ -137,8 +146,9 @@ const HarTimingChart: React.FC<HarTimingChartProps> = ({ entry }) => {
             paddingBottom: 4,
           }}
         >
-          <div style={{ minWidth: 620 }}>
+          <div className="har-timing-grid" style={{ minWidth: 620 }}>
             <div
+              className="har-timing-grid__row"
               style={{
                 display: 'grid',
                 gridTemplateColumns: '190px minmax(240px, 1fr) 90px',
@@ -164,6 +174,7 @@ const HarTimingChart: React.FC<HarTimingChartProps> = ({ entry }) => {
                 </div>
                 {group.rows.map(row => {
                   const phase = phaseByKey.get(row.key);
+                  const label = timingRowLabel(row, phase);
                   const available = Boolean(phase?.available);
                   const duration = phase?.durationMs || 0;
                   const pos = positions.get(row.key) || { left: 0, width: 0 };
@@ -172,6 +183,9 @@ const HarTimingChart: React.FC<HarTimingChartProps> = ({ entry }) => {
                   return (
                     <div
                       key={row.key}
+                      className="har-timing-grid__row"
+                      role="group"
+                      aria-label={`${label}：${available ? formatHarTime(duration) : '未记录'}。${row.help}${phase?.attributionAvailable === false ? '；SSL 字段缺失或非法，连接耗时无法拆分为 TCP 与 TLS' : ''}${available && phase?.positionAvailable === false ? '；缺少前置阶段，未绘制推算位置' : ''}`}
                       style={{
                         display: 'grid',
                         gridTemplateColumns: '190px minmax(240px, 1fr) 90px',
@@ -183,10 +197,11 @@ const HarTimingChart: React.FC<HarTimingChartProps> = ({ entry }) => {
                     >
                       <Tooltip title={row.help}>
                         <span style={{ fontSize: 13, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-                          {row.label}
+                          {label}
                         </span>
                       </Tooltip>
                       <div
+                        aria-hidden="true"
                         style={{
                           height: 16,
                           background: 'var(--bg-base)',
@@ -197,7 +212,7 @@ const HarTimingChart: React.FC<HarTimingChartProps> = ({ entry }) => {
                         }}
                       >
                         {available && phase?.positionAvailable !== false && duration > 0 && (
-                          <Tooltip title={`${row.label}: ${formatHarTime(duration)} (${((duration / denom) * 100).toFixed(1)}%)`}>
+                          <Tooltip title={`${label}: ${formatHarTime(duration)} (${((duration / denom) * 100).toFixed(1)}%)`}>
                             <div
                               style={{
                                 position: 'absolute',
@@ -205,11 +220,25 @@ const HarTimingChart: React.FC<HarTimingChartProps> = ({ entry }) => {
                                 width,
                                 height: '100%',
                                 background: row.color,
-                                borderRadius: 8,
-                                cursor: 'pointer',
+                                borderRadius: 4,
                               }}
                             />
                           </Tooltip>
+                        )}
+                        {available && phase?.positionAvailable === false && (
+                          <span
+                            style={{
+                              position: 'absolute',
+                              inset: 0,
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              color: 'var(--text-muted)',
+                              fontSize: 11,
+                            }}
+                          >
+                            位置不可推算
+                          </span>
                         )}
                       </div>
                       <span
@@ -244,7 +273,7 @@ const HarTimingChart: React.FC<HarTimingChartProps> = ({ entry }) => {
       <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.6 }}>
         如果响应头包含 Server-Timing，下方 Server-Timing 区域可辅助后端定位服务端内部耗时；它不会和浏览器侧 Timing 合并到同一张图。
       </div>
-    </div>
+    </section>
   );
 };
 

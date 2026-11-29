@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useLayoutEffect } from 'react';
 import '@testing-library/jest-dom';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { ReadableStream as NodeReadableStream } from 'stream/web';
@@ -7,6 +7,7 @@ import { diagnoseHar } from '../../harDiagnosis';
 import type { HarAnalysisResult } from '../../harParser';
 import HarNoviceDiagnosisOverview from '../../components/har/HarNoviceDiagnosisOverview';
 import { NavigationProvider, useNavigation } from '../../contexts/NavigationContext';
+import { getFileIdentity } from '../../contexts/fileIdentity';
 import { createExecutableFileFormatRegistry, createFileParseInput } from '../../upload/createFileFormatIntake';
 import { confirmFileParser, prepareFileFormat } from '../../upload/fileFormatGateway';
 import type { UploadedParseResult } from '../../upload/parseUploadedInput';
@@ -17,13 +18,17 @@ jest.mock('antd', () => {
     <section>{items?.map(item => <div key={item.key}>{item.label}</div>)}</section>
   );
   return {
+    Input: jest.requireActual('antd/lib/input').default,
+    Checkbox: jest.requireActual('antd/lib/checkbox').default,
+    Radio: jest.requireActual('antd/lib/radio').default,
     Card: ({ children }: { children: React.ReactNode }) => <section>{children}</section>,
     Tag: ({ children }: { children: React.ReactNode }) => <span>{children}</span>,
-    Button: ({ children, onClick, disabled }: { children: React.ReactNode; onClick?: () => void; disabled?: boolean }) => (
-      <button type="button" onClick={onClick} disabled={disabled}>{children}</button>
+    Button: ({ children, onClick, disabled, 'aria-label': label }: React.ButtonHTMLAttributes<HTMLButtonElement>) => (
+      <button type="button" onClick={onClick} disabled={disabled} aria-label={label}>{children}</button>
     ),
     Alert: ({ message, description }: { message?: React.ReactNode; description?: React.ReactNode }) => <div>{message}{description}</div>,
     Collapse,
+    Modal: () => null,
     message: { warning: jest.fn(), success: jest.fn(), error: jest.fn(), info: jest.fn() },
   };
 });
@@ -32,9 +37,6 @@ jest.mock('@ant-design/icons', () => {
   const Icon = () => <span />;
   return new Proxy({}, { get: () => Icon });
 });
-
-// The expert report is outside this user task; the novice result and navigation stay real.
-jest.mock('../../components/har/HarSummaryDiagnosis', () => () => null);
 
 const syntheticUrl = 'https://example.invalid/read-only?token=FAKE_TOKEN_VALUE';
 
@@ -77,8 +79,9 @@ async function parseLocalHar(entries: object[]): Promise<HarAnalysisResult> {
   return parsed.result;
 }
 
-const NavigationState = () => {
-  const { intent } = useNavigation();
+const NavigationState = ({ result }: { result: HarAnalysisResult }) => {
+  const { intent, setFiles } = useNavigation();
+  useLayoutEffect(() => { setFiles({ har: getFileIdentity(result) }); }, [result, setFiles]);
   return <output data-testid="navigation-intent">{JSON.stringify(intent)}</output>;
 };
 
@@ -89,7 +92,7 @@ beforeAll(() => {
 });
 
 describe('HAR connection reset delivery', () => {
-  it('takes a local mixed HAR through the real parser, limited conclusion, first action, request navigation and safe handoff', async () => {
+  it('keeps reset evidence in the HAR model and passes only the hostname to the terminal guide', async () => {
     const result = await parseLocalHar([resetEntry(0), resetEntry(1), resetEntry(2), healthyEntry()]);
     expect(result.totalRequests).toBe(4);
     expect(result.failedCount).toBe(3);
@@ -106,37 +109,24 @@ describe('HAR connection reset delivery', () => {
     expect(summary.actionPlan.find(group => group.role === 'user')?.actions[0]?.title).toBe('切换网络对比连接');
 
     const onOpenRequests = jest.fn();
-    const previousClipboard = navigator.clipboard;
-    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
-    try {
-      render(
-        <NavigationProvider>
-          <HarNoviceDiagnosisOverview result={result} onOpenRequests={onOpenRequests} />
-          <NavigationState />
-        </NavigationProvider>
-      );
-      expect(screen.getByRole('heading', { name: /3 个请求连接被重置/ })).toBeInTheDocument();
-      expect(screen.getByText(/不能确认哪一方重置连接/)).toBeInTheDocument();
-      expect(screen.getByRole('heading', { name: '切换网络对比连接' })).toBeInTheDocument();
-      fireEvent.click(screen.getByRole('button', { name: '查看关联请求' }));
-      expect(onOpenRequests).toHaveBeenCalledTimes(1);
-      expect(JSON.parse(screen.getByTestId('navigation-intent').textContent || '{}')).toMatchObject({
-        tab: 'requests',
-        fileType: 'har',
-        filters: { requestIds: [0, 1, 2] },
-        highlight: { requestIds: [0, 1, 2] },
-        scrollTo: { type: 'request', id: 0 },
-      });
-      fireEvent.click(screen.getByRole('button', { name: '复制给 IT / 客服' }));
-      const handoff = screen.getByLabelText('手动选择以下全文复制') as HTMLTextAreaElement;
-      expect(handoff.value).toContain('ERR_CONNECTION_RESET');
-      expect(handoff.value).toContain('不能确认哪一方重置连接');
-      expect(handoff.value).toContain('切换网络对比连接');
-      expect(handoff.value).toContain('请求引用 ID：0、1、2');
-      expect(handoff.value).not.toContain('FAKE_TOKEN_VALUE');
-    } finally {
-      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: previousClipboard });
-    }
+    render(
+      <NavigationProvider>
+        <HarNoviceDiagnosisOverview result={result} onOpenRequests={onOpenRequests} />
+        <NavigationState result={result} />
+      </NavigationProvider>
+    );
+    expect(screen.getByRole('heading', { name: '终端命令引导' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: /3 个请求连接被重置/ })).not.toBeInTheDocument();
+    expect(screen.getByLabelText('待执行命令')).toHaveValue('nslookup example.invalid');
+    fireEvent.click(screen.getByRole('button', { name: '查看请求 · example.invalid' }));
+    expect(onOpenRequests).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(screen.getByTestId('navigation-intent').textContent || '{}')).toMatchObject({
+      tab: 'requests',
+      fileType: 'har',
+      filters: { requestIds: [0, 1, 2] },
+      highlight: { requestIds: [0, 1, 2] },
+      scrollTo: { type: 'request', id: 0 },
+    });
   });
 
   it('keeps one reset as a request phenomenon without claiming a resetter', async () => {

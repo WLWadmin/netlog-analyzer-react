@@ -3,6 +3,7 @@ import type { AnalysisResult } from '../../parsers/netlog/parser';
 import { getHarRequestIssue } from './harRequestIssue';
 import type { DiagnosisObservation } from './diagnosisObservation';
 import type { RequestCorrelation } from './requestCorrelation';
+import type { TimeAlignmentContext } from './timeAlignment';
 
 export interface DiagnosisCoverage {
   totalAbnormalObjects: number;
@@ -152,27 +153,89 @@ export function calculateCombinedDiagnosisCoverage(
   harObservations: DiagnosisObservation[],
   netlogObservations: DiagnosisObservation[],
   correlations: RequestCorrelation[],
-  denominatorMayBeIncomplete = false
+  denominatorMayBeIncomplete = false,
+  mergeContext?: { timeContext: TimeAlignmentContext; comparable: boolean },
 ): DiagnosisCoverage {
   const objects = new Map<string, DiagnosisObservation[]>();
   const add = (key: string, observation: DiagnosisObservation) => {
     objects.set(key, [...(objects.get(key) || []), observation]);
   };
 
-  harObservations.filter(item => item.primary).forEach(item => {
-    add(`har:${item.subject.requestId ?? item.id}`, item);
-  });
-  netlogObservations.filter(item => item.primary).forEach(netlog => {
-    const correlatedHar = harObservations.find(har => {
-      if (har.subject.requestId === undefined || har.subject.domain !== netlog.subject.domain) return false;
-      const correlation = correlations.find(item => item.harRequestId === har.subject.requestId);
-      return Boolean(correlation && correlation.score >= 0.9 && (har.category === netlog.category || har.category === 'unknown'));
+  const primaryHar = harObservations.filter(item => item.primary);
+  const primaryNetlog = netlogObservations.filter(item => item.primary);
+  const correlationsByRequest = new Map<number, RequestCorrelation[]>();
+  const requestsBySource = new Map<number, Set<number>>();
+  correlations.forEach(item => {
+    correlationsByRequest.set(item.harRequestId, [...(correlationsByRequest.get(item.harRequestId) || []), item]);
+    // Only competing strong claims make the reverse association ambiguous;
+    // another HAR's same-host clue does not identify this Source.
+    if (item.score < 0.9 || item.conflicts.length || item.netlogSourceIds.length !== 1) return;
+    item.netlogSourceIds.forEach(sourceId => {
+      const requests = requestsBySource.get(sourceId) || new Set<number>();
+      requests.add(item.harRequestId);
+      requestsBySource.set(sourceId, requests);
     });
-    if (correlatedHar) {
-      add(`har:${correlatedHar.subject.requestId}`, netlog);
+  });
+  const scopedByDomain = new Map<string, Map<number, Set<number>>>();
+  primaryNetlog.forEach(item => {
+    const { domain, sourceId } = item.subject;
+    if (!domain || sourceId === undefined || item.connectionFailureCode === undefined) return;
+    const scoped = scopedByDomain.get(domain) ?? new Map<number, Set<number>>();
+    const codes = scoped.get(sourceId) ?? new Set<number>();
+    codes.add(item.connectionFailureCode);
+    scoped.set(sourceId, codes);
+    scopedByDomain.set(domain, scoped);
+  });
+  const harByRequest = new Map<number, DiagnosisObservation[]>();
+  primaryHar.forEach(item => {
+    add(`har:${item.subject.requestId ?? item.id}`, item);
+    if (item.subject.requestId !== undefined) {
+      const items = harByRequest.get(item.subject.requestId) || [];
+      items.push(item);
+      harByRequest.set(item.subject.requestId, items);
+    }
+  });
+  primaryNetlog.forEach(netlog => {
+    const sourceId = netlog.subject.sourceId;
+    const totals = netlog.domainFailureTotals;
+    if (totals && netlog.subject.domain && totals.count > 0 && totals.sources.length === totals.count) {
+      // Drop the summary only when every counted failure has its own matching
+      // request detail. Duplicate or untracked contributors keep it visible.
+      const scoped = scopedByDomain.get(netlog.subject.domain);
+      if (scoped && new Set(totals.sources.map(source => source.sourceId)).size === totals.count
+        && totals.sources.every(({ sourceId, errorCode }) => scoped.get(sourceId)?.has(errorCode))) return;
+    }
+    // Reuse the strong reverse association; ambiguous claims still cannot
+    // merge. Keep every observation for a candidate request so duplicates
+    // retain the same ambiguity boundary as the former full HAR scan.
+    const requestIds = sourceId === undefined ? undefined : requestsBySource.get(sourceId);
+    const candidates = requestIds?.size === 1
+      ? Array.from(requestIds).flatMap(requestId => harByRequest.get(requestId) || [])
+      : [];
+    const matchedHar = candidates.filter(har => {
+      if (sourceId === undefined || har.subject.requestId === undefined
+        || !har.subject.domain || har.subject.domain !== netlog.subject.domain) return false;
+      const matches = correlationsByRequest.get(har.subject.requestId) || [];
+      const correlation = matches[0];
+      const time = mergeContext?.timeContext;
+      return Boolean(mergeContext?.comparable && time?.enabled && time.confidence === 'verified'
+        && time.windowMs !== undefined && Number.isFinite(time.windowMs)
+        && matches.length === 1 && correlation.score >= 0.9
+        && (correlation.level === 'exact-url-method' || correlation.level === 'same-origin-path-method')
+        && correlation.conflicts.length === 0 && correlation.netlogSourceIds.length === 1
+        && correlation.netlogSourceIds[0] === sourceId
+        && (correlation.primaryNetlogSourceId === undefined || correlation.primaryNetlogSourceId === sourceId)
+        && requestsBySource.get(sourceId)?.size === 1
+        && correlation.timeDeltaMs !== undefined && Number.isFinite(correlation.timeDeltaMs)
+        && correlation.timeDeltaMs >= 0 && correlation.timeDeltaMs <= time.windowMs
+        && (har.category === netlog.category || har.category === 'unknown'));
+    });
+    if (matchedHar.length === 1) {
+      add(`har:${matchedHar[0].subject.requestId}`, netlog);
       return;
     }
-    const subject = netlog.subject.domain || netlog.subject.sourceId || netlog.id;
+    const subject = sourceId !== undefined ? `source:${sourceId}`
+      : netlog.subject.safePath ? netlog.id : netlog.subject.domain || netlog.id;
     add(`netlog:${netlog.category}:${subject}`, netlog);
   });
 

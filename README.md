@@ -8,7 +8,7 @@
 
 ## 当前状态
 
-本轮有效交付范围与验收合同见 [HAR 连接重置 PRD](docs/network-diagnosis-product-redesign-prd.md)，可点击设计见 [结果页原型](docs/har-reset-result-prototype.html)。PRD 顶部本轮节覆盖旧阶段待办；历史收口报告只证明其记录版本，不作为当前运行证据。
+产品设计和历史原型的本地索引位于 `docs/product-design/README.md`，由 Git 忽略。本文说明当前代码提供的入口和验证方式。发布及现场验收以对应版本的实际记录为准。
 
 - NetLog、HAR 和 Go 服务日志是常规可用入口。
 - HAR 与 NetLog 可以独立分析，也可以追加同次复现文件进行联合诊断。
@@ -104,12 +104,12 @@ NetLog：
 1. **结论与行动**：流程卡片先解释现象、影响、依据与证据缺口，再给出当前可执行行动、预期观察、前提和回退。用户记录恢复、无变化或变差后，可确认回退、进入下一步或转交；最后一次结果可更正。反馈不会自动确认根因或提高置信度。
 2. **请求详情**：核对失败/慢请求、错误码、耗时和关键请求字段。
 3. **证据链**：查看 HAR 关联、DNS/IP、代理、错误分布和限制。
-4. **专家分析**：进入 Data Loaded、事件、源链路、Timeline、协议、网络状态、性能、A-B 和完整报告。
+4. **专家分析**：默认打开 Data Loaded。事件、源链路、Timeline、协议、网络状态、性能、A-B 和完整报告可从侧栏直接进入。
 5. **原始事件**：按结构或 Dataset 分页结果复核原始字段。
 
 HAR：
 
-1. **网络问题定位**：查看请求层现象、影响和补证建议。
+1. **网络问题定位**：从失败或慢请求中选取问题域名，可查看相关请求，也可在终端命令引导中生成检查命令并解释输出。
 2. **请求详情**：查看 Headers、Cookies、Timing、响应预览和失败字段。
 3. **原始证据**：按 JSON path 搜索或展开原始 HAR。
 
@@ -235,6 +235,14 @@ File
   → FinalDiagnosisSummary / 各格式事实模型
   → ResultWorkbenchShell + 证据导航 + 本地导出
 ```
+
+解析结果页顶部的文件页签可切换已解析文件，左侧目录用于切换当前报告的分析模块。内容区顶部的「文件可靠性」会突出影响解析的记录与字段。HAR 和 NetLog 的「文件质量报告」在弹层中打开，可从报告定位受影响的请求或事件。
+
+NetLog 的「结论与行动」默认聚焦一个主问题和当前可做的一步。重点问题左栏下方的「查看全部发现」按问题分组，显示同类发现涉及的请求数量。只有一项重点问题时，入口位于结论卡片底部左侧。按 URL、请求 ID 或证据搜索可定位组内的具体记录。「终端命令引导」可直接选择目标、终端系统和检查类型，再复制命令、粘贴输出。可识别时按 NetLog 的采集系统选择命令。检查包括 TCP 443 连通性和按平台选择的 traceroute 或 tracert，macOS 和 Linux 还提供 dig。此前检查记录从弹窗查看，交接摘要只保留解释结果。慢请求可安全复测时优先再试一次，仍有问题可直接复制摘要交给支持人员。代理配置作为环境信息展示。能通过明确的 Source 依赖匹配失败请求时，结果会同时给出请求、代理选择和终态错误。自用代理的对照验证须符合组织策略，受管代理由 IT 核验。
+
+终端输出识别到与所选检查不一致时，可确认切换并直接解读已粘贴的内容。DNS 按明确的别名关系归属答案，参考 [RFC 1034 §3.6.2](https://www.rfc-editor.org/rfc/rfc1034#section-3.6.2)。路由追踪区分回复与探测超时，参考 [traceroute 手册](https://man.openbsd.org/traceroute) 和 [Microsoft tracert 文档](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/tracert)。Windows TCP 443 按 [Test-NetConnection](https://learn.microsoft.com/en-us/powershell/module/nettcpip/test-netconnection) 的目标、端口和连接结果字段解读。Ping 和 macOS/Linux 上的 TCP 443 提供命令与阅读提示。 问题仍能复现且现有证据不足时，从复现前开始重新采集，复现结束后保存文件。
+
+每种格式的通用分析边界在对应报告的首个标签顶部展示。各标签仍提供与内容相关的文件质量和证据限制。
 
 主要目录：
 

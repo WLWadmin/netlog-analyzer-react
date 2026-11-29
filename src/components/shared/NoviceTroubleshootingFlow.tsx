@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Alert, Button, Tag } from 'antd';
+import type { VerificationOS } from '../../diagnosis/shared/manualVerification';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Alert, Button, Checkbox, Tag } from 'antd';
 import {
   CheckCircleOutlined,
   ExclamationCircleOutlined,
@@ -19,18 +20,26 @@ import {
   type TroubleshootingOutcome,
   type TroubleshootingSession,
 } from '../../diagnosis/shared';
+import { controlTroubleshootingSession, skipTroubleshootingStep } from '../../diagnosis/shared/troubleshootingSop';
+import { useFileViewState } from '../../contexts/useFileViewState';
+import { useDiagnosisReadingOwner } from './DiagnosisReadingContext';
+import ManualVerificationGuide from './ManualVerificationGuide';
 
 interface NoviceTroubleshootingFlowProps {
   finalSummary: FinalDiagnosisSummary;
   onRecordTextChange?: (text: string) => void;
   onOpenHarRequests?: (requestIds: number[]) => void;
   onOpenNetlogEvidence?: (sourceIds: number[], eventIds: string[]) => void;
+  netlogWorkbench?: boolean;
+  defaultTerminalTarget?: string;
+  defaultOS?: VerificationOS;
 }
 
-const OUTCOME_LABELS: Record<TroubleshootingOutcome, string> = {
+const OUTCOME_LABELS: Record<TroubleshootingOutcome | 'skipped', string> = {
   improved: '恢复正常',
   unchanged: '仍有问题',
   worse: '情况变差',
+  skipped: '跳过，未执行',
 };
 
 const NoviceTroubleshootingFlow: React.FC<NoviceTroubleshootingFlowProps> = ({
@@ -38,15 +47,25 @@ const NoviceTroubleshootingFlow: React.FC<NoviceTroubleshootingFlowProps> = ({
   onRecordTextChange,
   onOpenHarRequests,
   onOpenNetlogEvidence,
+  netlogWorkbench = false,
+  defaultTerminalTarget,
+  defaultOS,
 }) => {
   const plan = useMemo(() => buildTroubleshootingPlan(finalSummary), [finalSummary]);
-  const [session, setSession] = useState<TroubleshootingSession>(() => createTroubleshootingSession(plan));
-  useEffect(() => setSession(createTroubleshootingSession(plan)), [plan]);
+  const owner = useDiagnosisReadingOwner(finalSummary);
+  const [session, setSession] = useFileViewState<TroubleshootingSession>(owner, 'troubleshooting', 'session', createTroubleshootingSession(plan));
+  const [commandRecordText, setCommandRecordText] = useState('');
+  const [actionApproved, setActionApproved] = useState(false);
+  const handleCommandRecordText = useCallback((text: string) => setCommandRecordText(text), []);
 
   const step = currentTroubleshootingStep(plan, session);
+  useEffect(() => setActionApproved(false), [owner, step?.id, session.control]);
   const lastRecord = session.history[session.history.length - 1];
   const roleTasks = getRelevantRoleTasks(plan, session);
   const headline = finalSummary.headline[0];
+  const suggestedCategory = step?.category || plan.fallbackCategory;
+  const proxySelectionMissing = netlogWorkbench && suggestedCategory === 'proxy'
+    && !headline?.relatedCardIds.some(id => id.startsWith('netlog-proxy-request-'));
   const relatedCards = finalSummary.expertCards.filter(card => headline?.relatedCardIds.includes(card.id));
   const evidence = headline?.keyEvidence[0] || relatedCards.flatMap(card => card.evidence).find(item => !item.conflictWith);
   const counterEvidence = relatedCards.flatMap(card => card.evidence).find(item => item.conflictWith);
@@ -76,7 +95,7 @@ const NoviceTroubleshootingFlow: React.FC<NoviceTroubleshootingFlowProps> = ({
     if (session.history.length === 0) {
       onRecordTextChange((session.state === 'HANDOFF_READY'
         ? '用户侧没有适合自行执行的安全步骤，尚未修改设置。'
-        : '尚未执行恢复操作。') + '\n' + currentText);
+        : '尚未执行恢复操作。') + '\n' + currentText + `\n流程控制：${session.control || '进行中'}\n${commandRecordText}`);
       return;
     }
     const records = session.history.map((record, index) => {
@@ -85,8 +104,8 @@ const NoviceTroubleshootingFlow: React.FC<NoviceTroubleshootingFlowProps> = ({
       return `${index + 1}. ${historyStep?.actionTitle || record.stepId}：${OUTCOME_LABELS[record.outcome]}${rollback}`
         + (historyStep ? `\n   操作：${historyStep.actionDetail}\n   预期：${historyStep.expectedObservation}` : '');
     }).join('\n');
-    onRecordTextChange(`${records}\n${currentText}\n限制：用户反馈不会自动确认根因或提高结论等级。`);
-  }, [onRecordTextChange, plan, session]);
+    onRecordTextChange(`${records}\n${currentText}\n流程控制：${session.control || '进行中'}\n${commandRecordText}\n限制：用户反馈不会自动确认根因或提高结论等级。`);
+  }, [onRecordTextChange, plan, session, commandRecordText]);
 
   const record = (outcome: TroubleshootingOutcome) => {
     setSession(current => recordTroubleshootingOutcome(plan, current, outcome));
@@ -94,10 +113,19 @@ const NoviceTroubleshootingFlow: React.FC<NoviceTroubleshootingFlowProps> = ({
   const continueFlow = () => setSession(current => continueTroubleshootingSession(current));
   const correctLast = () => setSession(current => correctLastTroubleshootingOutcome(current));
   const showRoleTasks = session.state === 'DIRECTION_SUPPORTED' || session.state === 'HANDOFF_READY';
+  const controls = <>
+    <div className="novice-flow-outcomes">
+      <Button disabled={Boolean(session.control)} onClick={() => setSession(current => controlTroubleshootingSession(current, 'paused'))}>暂停引导</Button>
+      {session.control === 'paused' && <Button onClick={() => setSession(current => controlTroubleshootingSession(current, 'resume'))}>恢复引导</Button>}
+      <Button danger disabled={session.control === 'stopped'} onClick={() => setSession(current => controlTroubleshootingSession(current, 'stopped'))}>停止引导</Button>
+    </div>
+    {session.control && <Alert type="warning" title={session.control === 'paused' ? '引导已暂停' : '引导已停止'}
+      description={`页面控制不会终止终端命令或恢复配置；请在终端按 Ctrl+C，并人工回退。${step?.rollback || '保持原配置。'}`} />}
+  </>;
 
   return (
     <div className="novice-troubleshooting-flow">
-      <div className="novice-flow-intro">
+      {!netlogWorkbench && <div className="novice-flow-intro">
         <section className="novice-troubleshooting-problem novice-flow-card">
           <div className="novice-flow-kicker"><ExclamationCircleOutlined /> 发生了什么</div>
           <h3>{headline?.title || step?.problemTitle || plan.fallbackProblemTitle}</h3>
@@ -120,9 +148,20 @@ const NoviceTroubleshootingFlow: React.FC<NoviceTroubleshootingFlowProps> = ({
             </div>
           )}
         </section>
-      </div>
+      </div>}
 
-      {session.state === 'ACTION_PENDING' && step && (
+      {!netlogWorkbench && controls}
+      <ManualVerificationGuide owner={owner}
+        defaultTarget={defaultTerminalTarget}
+        defaultOS={defaultOS}
+        category={finalSummary.status === 'insufficient-data' || headline?.kind === 'needs-more-data' || proxySelectionMissing
+          ? 'quality' : suggestedCategory}
+        disabled={Boolean(session.control)}
+        netlogWorkbench={netlogWorkbench}
+        onWorse={() => setSession(current => controlTroubleshootingSession(current, 'paused'))}
+        onRecordTextChange={handleCommandRecordText} />
+      {netlogWorkbench && controls}
+      {session.state === 'ACTION_PENDING' && !session.control && step && (
         <section className="novice-troubleshooting-action novice-flow-card">
           <div className="novice-flow-kicker"><ThunderboltOutlined /> 现在先做这一件事</div>
           <h3>{step.actionTitle}</h3>
@@ -140,10 +179,14 @@ const NoviceTroubleshootingFlow: React.FC<NoviceTroubleshootingFlowProps> = ({
             </div>
           </div>
           <Alert type="warning" showIcon message="操作前提" description={step.prerequisite} />
+          {step.sourceAction.risk === 'needs-approval' && <Checkbox checked={actionApproved} onChange={event => setActionApproved(event.target.checked)}>
+            已记录原设置、先采集证据并获得组织许可
+          </Checkbox>}
           <div className="novice-flow-outcomes">
-            <Button type="primary" icon={<CheckCircleOutlined />} onClick={() => record('improved')}>恢复正常了</Button>
-            <Button onClick={() => record('unchanged')}>还是有问题</Button>
-            <Button danger onClick={() => record('worse')}>变得更差</Button>
+            <Button disabled={step.sourceAction.risk === 'needs-approval' && !actionApproved} icon={<CheckCircleOutlined />} onClick={() => record('improved')}>恢复正常了</Button>
+            <Button disabled={step.sourceAction.risk === 'needs-approval' && !actionApproved} onClick={() => record('unchanged')}>还是有问题</Button>
+            <Button disabled={step.sourceAction.risk === 'needs-approval' && !actionApproved} onClick={() => record('worse')}>变得更差</Button>
+            <Button onClick={() => setSession(current => skipTroubleshootingStep(plan, current))}>跳过此行动（未执行）</Button>
           </div>
         </section>
       )}
@@ -174,7 +217,7 @@ const NoviceTroubleshootingFlow: React.FC<NoviceTroubleshootingFlowProps> = ({
         <section className="novice-flow-card novice-flow-next">
           <div className="novice-flow-kicker">结果：仍有问题</div>
           <p>这条方向暂未得到支持。记录当前结果后，继续下一项安全验证。</p>
-          <Button type="primary" onClick={continueFlow}>继续下一步定位</Button>
+          <Button type="primary" disabled={Boolean(session.control)} onClick={continueFlow}>继续下一步定位</Button>
         </section>
       )}
 
@@ -198,7 +241,7 @@ const NoviceTroubleshootingFlow: React.FC<NoviceTroubleshootingFlowProps> = ({
             <li key={`${item.stepId}-${index}`}>
               {plan.steps[item.stepIndex]?.actionTitle || item.stepId}：{OUTCOME_LABELS[item.outcome]}
               {item.rollbackConfirmed ? ' · 已确认还原' : ''}
-              {index === session.history.length - 1 && <Button type="link" size="small" onClick={correctLast}>更正上次结果</Button>}
+              {index === session.history.length - 1 && <Button type="text" size="small" onClick={correctLast}>更正上次结果</Button>}
             </li>
           ))}</ol>
         )}

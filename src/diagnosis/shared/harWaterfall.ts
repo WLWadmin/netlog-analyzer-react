@@ -161,18 +161,18 @@ export function getHarWaterfallMarkers(
 }
 
 const SEGMENT_STYLES: Record<HarDisplayTimingPhaseKey | 'unaccounted', { label: string; color: string; striped?: boolean }> = {
-  queueing: { label: 'Queueing', color: 'rgba(148, 163, 184, 0.72)' },
-  stalled: { label: 'Stalled', color: 'rgba(100, 116, 139, 0.72)' },
-  proxy: { label: 'Proxy', color: 'rgba(156, 163, 175, 0.72)' },
-  dns: { label: 'DNS', color: 'rgba(96, 165, 250, 0.78)' },
-  tcp: { label: 'TCP', color: 'rgba(251, 146, 60, 0.78)' },
-  ssl: { label: 'SSL', color: 'rgba(168, 85, 247, 0.78)' },
-  'service-worker-preparation': { label: 'SW Prep', color: 'rgba(20, 184, 166, 0.42)' },
-  'service-worker-request': { label: 'SW Request', color: 'rgba(13, 148, 136, 0.42)' },
-  send: { label: 'Send', color: 'rgba(125, 211, 252, 0.78)' },
-  wait: { label: 'Waiting', color: 'rgba(74, 222, 128, 0.72)' },
-  receive: { label: 'Download', color: 'rgba(22, 163, 74, 0.78)' },
-  unaccounted: { label: 'Unaccounted', color: 'rgba(148, 163, 184, 0.24)', striped: true },
+  queueing: { label: 'Queueing', color: 'color-mix(in srgb, var(--text-muted) 72%, transparent)' },
+  stalled: { label: 'Stalled', color: 'color-mix(in srgb, var(--text-secondary) 72%, transparent)' },
+  proxy: { label: 'Proxy', color: 'color-mix(in srgb, var(--border-light) 72%, transparent)' },
+  dns: { label: 'DNS', color: 'color-mix(in srgb, var(--color-info) 78%, transparent)' },
+  tcp: { label: 'TCP', color: 'color-mix(in srgb, var(--accent-orange) 78%, transparent)' },
+  ssl: { label: 'SSL', color: 'color-mix(in srgb, var(--accent-purple) 78%, transparent)' },
+  'service-worker-preparation': { label: 'SW Prep', color: 'color-mix(in srgb, var(--accent-cyan) 42%, transparent)' },
+  'service-worker-request': { label: 'SW Request', color: 'color-mix(in srgb, var(--accent-cyan) 64%, transparent)' },
+  send: { label: 'Send', color: 'color-mix(in srgb, var(--color-info) 58%, transparent)' },
+  wait: { label: 'Waiting', color: 'color-mix(in srgb, var(--color-success) 72%, transparent)' },
+  receive: { label: 'Download', color: 'color-mix(in srgb, var(--color-primary) 88%, transparent)' },
+  unaccounted: { label: 'Unaccounted', color: 'color-mix(in srgb, var(--text-muted) 24%, transparent)', striped: true },
 };
 
 export function getHarWaterfallSegments(entry: HarRequestEntry, range?: HarWaterfallRange): HarWaterfallSegment[] {
@@ -188,13 +188,13 @@ export function getHarWaterfallSegments(entry: HarRequestEntry, range?: HarWater
         leftPercent: clampPercent((phase.startOffsetMs / total) * 100),
         widthPercent: clampPercent((phase.durationMs / total) * 100),
         durationMs: phase.durationMs,
-        label: style.label,
+        label: phase.key === 'tcp' && phase.attributionAvailable === false ? 'Connection (unsplit)' : style.label,
         color: style.color,
         striped: style.striped,
       };
     });
 
-  if (timing.unaccountedMs > 0 && getHarTimingCompleteness(entry).complete) {
+  if (timing.unaccountedMs > 0 && getHarTimingCompleteness(entry).complete && timing.positionsComplete) {
     const style = SEGMENT_STYLES.unaccounted;
     segments.push({
       key: 'unaccounted',

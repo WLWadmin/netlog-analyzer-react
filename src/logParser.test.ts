@@ -1,6 +1,19 @@
 import { parseLogFile } from './logParser';
 
 describe('logParser', () => {
+  test('WP08 keeps physical input line numbers through blanks, skipped lines, duplicate text and time sorting', () => {
+    const duplicate = '[w1] Info 2026-06-25 12:00:02 Got Success 200 GET:https://example.test/repeated | body -> {"text":"中文😀"} | +10ms';
+    const earlier = '[w2] Error 2026-06-25 12:00:01 Got Error statusCode:500 GET:https://example.test/repeated | +20ms';
+    const result = parseLogFile(['unrecognized', '', duplicate, earlier, duplicate].join('\r\n'));
+    expect(result.entries).toMatchObject([
+      { id: 'entry-2', lineNumber: 4, rawLine: earlier },
+      { id: 'entry-1', lineNumber: 3, rawLine: duplicate },
+      { id: 'entry-3', lineNumber: 5, rawLine: duplicate },
+    ]);
+    expect(result.skippedLineEntries).toEqual([{ lineNumber: 1, rawLine: 'unrecognized' }]);
+    expect(result.stats).toMatchObject({ total: 3, success: 2, error: 1 });
+  });
+
   test('parseLogFile should parse Go service log and keep display-only insight', () => {
     const content = [
       '[w1] Info 2026-06-25 12:00:00 Got Success 200 GET:https://example.com/api | header -> trace=1 | body -> {"statusCode":200} | +10ms',

@@ -53,6 +53,10 @@ export interface NetlogDatasetStore {
     prerenderState?: PrerenderStateView
   ): NetlogDatasetMeta;
   get(analysisId: string): NetlogDataset | undefined;
+  /** A Worker query holds this lease until its async reads settle. */
+  borrow(analysisId: string, borrowerId: string): (() => void) | undefined;
+  activeLeaseCount(analysisId: string): number;
+  isReleaseRequested(analysisId: string): boolean;
   release(analysisId: string): boolean;
   releaseAll(): number;
   size(): number;
@@ -60,7 +64,10 @@ export interface NetlogDatasetStore {
 
 export function createNetlogDatasetStore(): NetlogDatasetStore {
   let counter = 0;
+  const instanceId = Math.random().toString(36).slice(2);
   const datasets = new Map<string, NetlogDataset>();
+  const borrowers = new Map<string, Set<string>>();
+  const releaseRequested = new Set<string>();
 
   const importFile = (
     file: File,
@@ -81,7 +88,7 @@ export function createNetlogDatasetStore(): NetlogDatasetStore {
     prerenderState?: PrerenderStateView
   ): NetlogDatasetMeta => {
     counter += 1;
-    const analysisId = `netlog-dataset-${Date.now()}-${counter}`;
+    const analysisId = `netlog-dataset-${Date.now()}-${instanceId}-${counter}`;
     const meta: NetlogDatasetMeta = {
       analysisId,
       fileName: file.name,
@@ -97,11 +104,43 @@ export function createNetlogDatasetStore(): NetlogDatasetStore {
 
   return {
     importFile,
-    get: (analysisId) => datasets.get(analysisId),
-    release: (analysisId) => datasets.delete(analysisId),
+    get: (analysisId) => releaseRequested.has(analysisId) ? undefined : datasets.get(analysisId),
+    borrow: (analysisId, borrowerId) => {
+      if (!datasets.has(analysisId) || releaseRequested.has(analysisId)) return undefined;
+      const leases = borrowers.get(analysisId) ?? new Set<string>();
+      if (leases.has(borrowerId)) return undefined;
+      leases.add(borrowerId);
+      borrowers.set(analysisId, leases);
+      let returned = false;
+      return () => {
+        if (returned) return;
+        returned = true;
+        leases.delete(borrowerId);
+        if (leases.size === 0) {
+          borrowers.delete(analysisId);
+          if (releaseRequested.delete(analysisId)) datasets.delete(analysisId);
+        }
+      };
+    },
+    activeLeaseCount: analysisId => borrowers.get(analysisId)?.size ?? 0,
+    isReleaseRequested: analysisId => releaseRequested.has(analysisId),
+    release: analysisId => {
+      if ((borrowers.get(analysisId)?.size ?? 0) > 0) {
+        releaseRequested.add(analysisId);
+        return false;
+      }
+      releaseRequested.delete(analysisId);
+      return datasets.delete(analysisId);
+    },
     releaseAll: () => {
-      const count = datasets.size;
-      datasets.clear();
+      let count = 0;
+      for (const analysisId of datasets.keys()) {
+        if ((borrowers.get(analysisId)?.size ?? 0) > 0) releaseRequested.add(analysisId);
+        else {
+          datasets.delete(analysisId);
+          count += 1;
+        }
+      }
       return count;
     },
     size: () => datasets.size,

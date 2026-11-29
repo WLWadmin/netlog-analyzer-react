@@ -1,4 +1,4 @@
-import type { NavigationIntent } from '../../contexts/NavigationContext';
+import type { NavigationIntent, NavigationScrollTo } from '../../contexts/NavigationContext';
 import type { DiagnosticCard } from './types';
 
 // 诊断卡“查看证据”的目标 tab（允许扩展到性能/协议等 tab，因此用 string）
@@ -8,6 +8,25 @@ export interface EvidenceNavigationTarget {
   kind: EvidenceNavigationKind;
   label: string;
   intent: NavigationIntent;
+}
+
+export interface NetlogEventNavigationHint {
+  sourceId?: string;
+  eventType?: string;
+  scrollTo?: NavigationScrollTo;
+}
+
+export function buildNetlogEventNavigationHint(eventId?: string): NetlogEventNavigationHint {
+  if (!eventId) return {};
+  if (/^\d+$/.test(eventId)) {
+    return { scrollTo: { type: 'event', id: Number(eventId) } };
+  }
+  const logicalId = eventId.match(/^(\d+):(.+)$/);
+  if (!logicalId) return {};
+  return {
+    sourceId: logicalId[1],
+    eventType: logicalId[2],
+  };
 }
 
 function uniqBy<T>(arr: T[], keyFn: (x: T) => string): T[] {
@@ -113,6 +132,17 @@ export function buildEvidenceNavigationTargets(card: DiagnosticCard): EvidenceNa
   }
 
   // 4) Raw evidence：优先使用 evidence.fieldPath（只取首个，避免按钮爆炸）
+  const eventId = card.relatedEventIds?.[0] ?? card.navigationTarget?.eventIds?.[0]
+    ?? card.evidence.find(evidence => evidence.source === 'netlog' || evidence.originalSource === 'netlog')?.eventIds?.[0];
+  if (eventId) {
+    const hint = buildNetlogEventNavigationHint(eventId);
+    if (hint.scrollTo || hint.sourceId) targets.push({
+      kind: 'events', label: '查看原始事件',
+      intent: { tab: 'events', fileType: 'netlog', evidenceSource: 'netlog',
+        filters: hint.sourceId ? { sourceId: hint.sourceId, eventType: hint.eventType } : undefined,
+        scrollTo: hint.scrollTo },
+    });
+  }
   const fieldPath = getFirstFieldPath(card);
   if (fieldPath) {
     const ev = (card.evidence || []).find(e => e.fieldPath && e.fieldPath.trim());
@@ -143,6 +173,10 @@ export function buildEvidenceNavigationTargets(card: DiagnosticCard): EvidenceNa
       String(f.sourceId ?? ''),
       String(f.keyword ?? ''),
       String(f.paramField ?? ''),
+      String(t.intent.scrollTo?.id ?? ''),
     ].join('|');
-  });
+  }).map(target => ({ ...target, intent: { ...target.intent,
+    targetFile: target.intent.fileType === 'har' || target.intent.fileType === 'netlog'
+      ? card.evidenceFiles?.[target.intent.fileType] : undefined,
+  } }));
 }

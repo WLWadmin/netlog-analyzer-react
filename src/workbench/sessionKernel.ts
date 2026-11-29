@@ -48,6 +48,9 @@ interface QueryToken {
   cancelled: boolean;
 }
 
+type SourceRequest = Extract<WorkbenchRequest,
+  { type: 'add-source' | 'replace-source' | 'add-comparison-baseline' }>;
+
 export interface WorkbenchSessionKernelOptions {
   queryTimeoutMs?: number;
   queryYieldInterval?: number;
@@ -106,6 +109,7 @@ export class WorkbenchSessionKernel {
   private state: WorkbenchSessionState = 'released';
   private revision = 0;
   private readonly activeQueries = new Map<string, QueryToken>();
+  private readonly sourceOperations = new Map<string, { request: SourceRequest; cancelled: boolean }>();
   private crossSource?: CrossSourceStore;
   private comparisonBaseline?: {
     adapter: MinimalTraceEngineAdapter;
@@ -204,16 +208,24 @@ export class WorkbenchSessionKernel {
   }
 
   async dispatchSourceFile(
-    request: Extract<
-      WorkbenchRequest,
-      { type: 'add-source' | 'replace-source' | 'add-comparison-baseline' }
-    >,
+    request: SourceRequest,
     file: File,
+    authorizeCommit: () => Promise<boolean> = async () => true,
   ): Promise<WorkbenchResponse> {
     const session = this.resolveSession(request);
     if ('type' in session) return session;
+    if (this.sourceOperations.has(request.requestId)) {
+      return structuredError(request.requestId, 'worker-failed', 'Duplicate source operation', true, request);
+    }
+    const operation = { request, cancelled: false };
+    this.sourceOperations.set(request.requestId, operation);
+    const current = () => !operation.cancelled
+      && this.sourceOperations.get(request.requestId) === operation
+      && !('type' in this.resolveSession(request));
+    const beforeCommit = async () => current() && await authorizeCommit() && current();
+    try {
     if (request.type === 'add-comparison-baseline') {
-      return this.addComparisonBaseline(request, file);
+      return await this.addComparisonBaseline(request, file, beforeCommit, () => !current());
     }
     if (!this.crossSource || !isTraceCrossSourceEnabled()) {
       return structuredError(
@@ -230,6 +242,8 @@ export class WorkbenchSessionKernel {
         request.expectedKind,
         file,
         request.type === 'replace-source' ? request.replacedSourceId : undefined,
+        beforeCommit,
+        current,
       );
       if (
         this.crossSource !== store
@@ -239,7 +253,6 @@ export class WorkbenchSessionKernel {
         || this.state === 'failed'
         || this.descriptor.sessionRevision !== request.sessionRevision
       ) {
-        store.release();
         return structuredError(
           request.requestId,
           'session-released',
@@ -262,6 +275,9 @@ export class WorkbenchSessionKernel {
         revokedFindingCount: result.revokedFindingCount,
       };
     } catch {
+      if (!current()) return structuredError(
+        request.requestId, 'session-released', 'Source operation was revoked or its session changed', true, request,
+      );
       return structuredError(
         request.requestId,
         'worker-failed',
@@ -270,11 +286,23 @@ export class WorkbenchSessionKernel {
         request,
       );
     }
+    } finally {
+      if (this.sourceOperations.get(request.requestId) === operation) this.sourceOperations.delete(request.requestId);
+    }
+  }
+
+  cancelSourceOperation(request: Pick<SourceRequest, 'requestId' | 'sourceToken' | 'sessionId' | 'sessionRevision'>): void {
+    const operation = this.sourceOperations.get(request.requestId);
+    if (operation && operation.request.sourceToken === request.sourceToken
+      && operation.request.sessionId === request.sessionId
+      && operation.request.sessionRevision === request.sessionRevision) operation.cancelled = true;
   }
 
   private async addComparisonBaseline(
     request: Extract<WorkbenchRequest, { type: 'add-comparison-baseline' }>,
     file: File,
+    beforeCommit: () => Promise<boolean>,
+    isCancelled: () => boolean,
   ): Promise<WorkbenchResponse> {
     if (!isTraceStage5Enabled()) {
       return structuredError(
@@ -289,7 +317,7 @@ export class WorkbenchSessionKernel {
     try {
       const parsed = await readTraceFileForWorker(file, {
         hint: 'trace',
-        isCancelled: () => this.state === 'released' || this.state === 'failed',
+        isCancelled,
         yieldControl: this.yieldControl,
         onProgress: () => undefined,
       });
@@ -301,16 +329,18 @@ export class WorkbenchSessionKernel {
         warnings: parsed.intake.warnings,
       });
       await adapter.analyze({
-        isCancelled: () => this.state === 'released' || this.state === 'failed',
+        isCancelled,
         yieldControl: this.yieldControl,
         onProgress: () => undefined,
       });
       const data = await adapter.buildSessionData({
-        isCancelled: () => this.state === 'released' || this.state === 'failed',
+        isCancelled,
         yieldControl: this.yieldControl,
         onProgress: () => undefined,
       });
       if (
+        !await beforeCommit()
+        ||
         !this.sessionData
         || !this.descriptor
         || this.state === 'released'
@@ -1793,6 +1823,7 @@ export class WorkbenchSessionKernel {
   }
 
   private releaseResources(): void {
+    for (const operation of this.sourceOperations.values()) operation.cancelled = true;
     for (const token of this.activeQueries.values()) token.cancelled = true;
     this.activeQueries.clear();
     this.sessionData?.timeline.release();
