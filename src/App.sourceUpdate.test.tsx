@@ -587,13 +587,20 @@ describe('G-APP-004 real App entry → production Worker', () => {
     expect(await screen.findByLabelText('NetLog 请求瀑布列表')).toHaveTextContent('总耗时未知');
   }, 25000);
 
-  it('four-path exact Event ID edits, Back restoration and direct expert performance entry', async () => {
-    const { view, sidebar } = await loadFourPathFixture(exactFilterFixture());
+  it('four-path direct expert performance entry with exact Event ID fixture', async () => {
+    const { sidebar } = await loadFourPathFixture(exactFilterFixture());
     await startFourPathDataset(sidebar);
     fireEvent.click(within(sidebar).getByRole('button', { name: '性能分析' }));
     await screen.findByText('请求耗时统计');
     recordFourPathEvidence('exact-expert-entry', { hash: window.location.hash,
       performanceText: findContractElement(document, '.netlog-workbench-content')?.textContent });
+    expect(window.location.hash).toBe('#netlog/expert/performance');
+    expect(screen.getByRole('button', { name: '打开请求 #7 生命周期详情' })).toHaveTextContent('150ms');
+  }, 25000);
+
+  it('four-path exact Event ID edits and Back restoration', async () => {
+    const { view, sidebar } = await loadFourPathFixture(exactFilterFixture());
+    await startFourPathDataset(sidebar);
     fireEvent.click(within(sidebar).getByRole('button', { name: '事件列表' }));
     await screen.findByText('Dataset Events');
     await waitFor(() => expect(findContractElement(view.container, 'tr[data-row-key="5"]')).not.toBeNull());
@@ -831,7 +838,6 @@ describe('G-APP-004 real App entry → production Worker', () => {
   }, 45000);
 
   it('WP09 real independent HAR A/B preserves both Worker origins and routes identical request IDs to the selected side', async () => {
-    mockRealHarPage = true;
     const text = JSON.stringify({ log: { version: '1.2', creator: { name: 'synthetic', version: '1' }, entries: [{
       startedDateTime: '2026-07-12T00:00:01.000Z', time: 100,
       request: { method: 'GET', url: 'https://example.test/shared', headers: [] },
@@ -840,14 +846,14 @@ describe('G-APP-004 real App entry → production Worker', () => {
     }], comment: 'normal-file' } });
     const view = render(<App />);
     await userEvent.upload(findContractElement<HTMLInputElement>(view.container, 'input[type=file]')!, new File([text], 'same.har'));
-    await screen.findByText('请求概览', { selector: 'strong' }, { timeout: 10000 });
+    await screen.findByText('HAR 原页', {}, { timeout: 10000 });
     await appendIndependent(text.replace('normal-body', 'abnormal-body').replace('normal-file', 'abnormal-file'), 'same.har');
     await waitFor(() => expect(responses.filter(r => r.type === 'success' && r.resultType === 'har')).toHaveLength(2));
-    await userEvent.click(await activeView('.analysis-progress-actions').findByRole('button', { name: '立即查看结果' }));
+    fireEvent.click(await activeView('.analysis-progress-actions').findByRole('button', { name: '立即查看结果' }));
     const parsed = responses.filter((r): r is Extract<WorkerResponse, { type: 'success' }> => r.type === 'success' && r.resultType === 'har');
     const homeButton = await activeView('.local-session-switcher').findByRole('button', { name: '首页与文件任务' });
     await waitFor(() => expect(homeButton).toBeEnabled());
-    await userEvent.click(homeButton);
+    fireEvent.click(homeButton);
     const panel = findContractElement<HTMLElement>(view.container, '.file-relationships-workbench')!;
     let relation = within(panel);
     fireEvent.click(activeView('.home-file-rail').getByRole('button', { name: '发起 A/B' }));
@@ -860,15 +866,33 @@ describe('G-APP-004 real App entry → production Worker', () => {
     fireEvent.click(await relation.findByText('双侧请求事实（2 项）', {}, { timeout: 10000 }));
     const baseline = findContractAncestor(relation.getByRole('heading', { name: '正常侧 HAR' }), 'section')!;
     const current = findContractAncestor(relation.getByRole('heading', { name: '异常侧 HAR' }), 'section')!;
-    fireEvent.click(within(baseline).getByRole('button', { name: '定位原请求 #0' }));
+    const baselineRequest = findContractAncestor(within(baseline).getByText('定位原请求 #0'), 'button')!;
+    expect(baselineRequest).toHaveRole('button');
+    expect(baselineRequest).toHaveAccessibleName('定位原请求 #0');
+    expect(baselineRequest).toBeVisible();
+    // Exercise the real HAR page when comparison navigation enters it.
+    mockRealHarPage = true;
+    fireEvent.click(baselineRequest);
     await waitFor(() => expect(findContractElement(view.container, '[data-local-session="current"]')).not.toHaveAttribute('hidden'));
     expect(window.location.hash).toBe('#har/requests');
     expect(await mockClient.getHarResponseBodyInWorker(parsed[0].rawDataId!, 0)).toMatchObject({ text: 'normal-body' });
-    fireEvent.click(within(findContractElement<HTMLElement>(document, '.relationship-return')!).getByRole('button', { name: '返回关系结果并恢复原文件位置' }));
-    fireEvent.click(within(current).getByRole('button', { name: '定位原请求 #0' }));
+    const returnToRelationship = () => {
+      const button = findContractAncestor(within(findContractElement<HTMLElement>(document, '.relationship-return')!)
+        .getByText('返回关系结果并恢复原文件位置'), 'button')!;
+      expect(button).toHaveRole('button');
+      expect(button).toHaveAccessibleName('返回关系结果并恢复原文件位置');
+      expect(button).toBeVisible();
+      fireEvent.click(button);
+    };
+    returnToRelationship();
+    const currentRequest = findContractAncestor(within(current).getByText('定位原请求 #0'), 'button')!;
+    expect(currentRequest).toHaveRole('button');
+    expect(currentRequest).toHaveAccessibleName('定位原请求 #0');
+    expect(currentRequest).toBeVisible();
+    fireEvent.click(currentRequest);
     await waitFor(() => expect(findContractElement(view.container, '[data-local-session="file-session-1"]')).not.toHaveAttribute('hidden'));
     expect(await mockClient.getHarResponseBodyInWorker(parsed[1].rawDataId!, 0)).toMatchObject({ text: 'abnormal-body' });
-    fireEvent.click(within(findContractElement<HTMLElement>(document, '.relationship-return')!).getByRole('button', { name: '返回关系结果并恢复原文件位置' }));
+    returnToRelationship();
     fireEvent.click(relation.getByRole('button', { name: '结束 A/B 对比' }));
     expect(requests.slice(beforeRequests).some(r => r.type === 'parse-har' || r.type === 'release-raw-data')).toBe(false);
     expect(await mockClient.getRawValueInWorker(parsed[0].rawDataId!, 'log.comment')).toMatchObject({ text: 'normal-file' });
@@ -1215,7 +1239,7 @@ describe('G-APP-004 real App entry → production Worker', () => {
     await waitFor(() => expect(activeView('.local-file-tasks').getAllByText('已取消')).toHaveLength(2));
   }, 10000);
 
-  it('DISC queue large homepage drop rejects overflow once and admits only an explicit retry', async () => {
+  async function startQueueEvidenceReports() {
     const view = render(<App />);
     const completedHar = JSON.parse(harText);
     completedHar.log.entries = [{
@@ -1231,6 +1255,11 @@ describe('G-APP-004 real App entry → production Worker', () => {
     holdNextParse = true;
     await appendIndependent(netlogText, 'active-A.json');
     await waitFor(() => expect(heldParse).toBeDefined());
+    return { view, original };
+  }
+
+  it('DISC queue large homepage drop rejects overflow once and admits only an explicit retry', async () => {
+    const { view, original } = await startQueueEvidenceReports();
     const files = Array.from({ length: 1000 }, (_, index) => new File([harText], `bulk-${index}.har`));
     const rejectedName = jest.spyOn(files[32], 'name', 'get');
     fireEvent.drop(findContractElement(view.container, '.analysis-progress-panel')!, { dataTransfer: { files } });
@@ -1258,6 +1287,12 @@ describe('G-APP-004 real App entry → production Worker', () => {
         .getByText('取消任务', { selector: 'button' }));
     act(() => { queuedCancelButtons.forEach(button => fireEvent.click(button)); });
     expect(activeView('.local-file-tasks').queryByText('排队中')).toBeNull();
+    expect(await mockClient.getRawValueInWorker(original.rawDataId!, 'log.comment')).toMatchObject({ text: '原 HAR' });
+    await finishQueueEvidenceNetlog(original.rawDataId!);
+  }, 20000);
+
+  it('DISC queue allows HAR evidence export while NetLog parsing is pending', async () => {
+    const { original } = await startQueueEvidenceReports();
     mockRealHarPage = true;
     fireEvent.click(within(findContractAncestor(activeView('.local-file-tasks').getByText('completed.har'), 'li')!).getByRole('button', { name: '打开报告' }));
     fireEvent.click(activeView('.result-workbench-sidebar').getByRole('button', { name: '请求详情' }));
@@ -1272,16 +1307,30 @@ describe('G-APP-004 real App entry → production Worker', () => {
     fireEvent.click(within(handoff).getByRole('button', { name: /取\s*消/ }));
     await waitFor(() => expect(screen.queryByLabelText('导出内容')).toBeNull());
     expect(await mockClient.getRawValueInWorker(original.rawDataId!, 'log.comment')).toMatchObject({ text: '原 HAR' });
-    fireEvent.click(activeView('.local-session-switcher').getByRole('button', { name: '首页与文件任务' }));
+    expect(requests.some(r => r.type === 'release-raw-data' && r.payload.rawDataId === original.rawDataId)).toBe(false);
+  }, 20000);
+
+  async function finishQueueEvidenceNetlog(harRawDataId: string) {
     act(() => heldParse?.());
-    const retainedTasks = within(activeViewElement('.local-file-tasks'));
-    const netlogTask = findContractAncestor(retainedTasks.getByText('active-A.json'), 'li')!;
-    const netlogReport = await within(netlogTask).findByRole('button', { name: '打开报告' }, { timeout: 10000 });
-    const originalTask = findContractAncestor(retainedTasks.getByText('completed.har'), 'li')!;
+    const netlogReport = await waitFor(() => {
+      const task = findContractAncestor(activeView('.local-file-tasks').getByText('active-A.json'), 'li')!;
+      return within(task).getByRole('button', { name: '打开报告' });
+    }, { timeout: 10000 });
+    const originalTask = findContractAncestor(activeView('.local-file-tasks').getByText('completed.har'), 'li')!;
     expect(within(originalTask).getByRole('button', { name: '打开报告' })).toBeEnabled();
     expect(requests.filter(r => r.type.startsWith('parse-'))).toHaveLength(2);
     const netlog = responses.find((r): r is Extract<WorkerResponse, { type: 'success' }> => r.type === 'success' && r.resultType === 'netlog')!;
     expect(await mockClient.getRawValueInWorker(netlog.rawDataId!, 'comment')).toMatchObject({ text: '原 NetLog' });
+    expect(requests.some(r => r.type === 'release-raw-data' && [harRawDataId, netlog.rawDataId].includes(r.payload.rawDataId))).toBe(false);
+    return { netlogReport, netlog };
+  }
+
+  it('DISC queue allows NetLog evidence export after parsing resumes', async () => {
+    const { original } = await startQueueEvidenceReports();
+    const harTask = findContractAncestor(activeView('.local-file-tasks').getByText('completed.har'), 'li')!;
+    fireEvent.click(within(harTask).getByRole('button', { name: '打开报告' }));
+    fireEvent.click(activeView('.local-session-switcher').getByRole('button', { name: '首页与文件任务' }));
+    const { netlogReport, netlog } = await finishQueueEvidenceNetlog(original.rawDataId!);
     fireEvent.click(netlogReport);
     fireEvent.mouseEnter(activeView('.result-navigation__actions').getByRole('button', { name: /导出报告/ }));
     fireEvent.click(await screen.findByRole('menuitem', { name: /JSON 数据/ }));
@@ -1364,17 +1413,27 @@ describe('G-APP-004 real App entry → production Worker', () => {
     // Remove the other waiting files so the retained file can run next without
     // consuming the production source budget on unrelated fixture reports.
     const waitingTasks = activeViewElement('.local-file-tasks');
-    for (let index = 1; index < 32; index++) {
-      // Keep real clicks and names while avoiding repeated ancestor visibility
-      // scans across the 32 retained task rows after each cancellation.
-      const cancel = within(findContractAncestor(within(waitingTasks).getByText(`full-${index}.json`), 'li')!)
-        .getByText('取消任务', { selector: 'button' });
-      expect(cancel).toHaveRole('button');
-      expect(cancel).toHaveAccessibleName('取消任务');
-      fireEvent.click(cancel);
-    }
+    // Batch the real cancellation clicks so React commits the 31 independent
+    // task updates together instead of repeatedly rendering the whole queue.
+    act(() => {
+      for (let index = 1; index < 32; index++) {
+        const cancel = within(findContractAncestor(within(waitingTasks).getByText(`full-${index}.json`), 'li')!)
+          .getByText('取消任务', { selector: 'button' });
+        expect(cancel).toHaveRole('button');
+        expect(cancel).toHaveAccessibleName('取消任务');
+        fireEvent.click(cancel);
+      }
+    });
     act(() => heldParse?.());
-    await waitFor(() => expect(activeView('.local-file-tasks').getAllByRole('button', { name: '打开报告' })).toHaveLength(2), { timeout: 10000 });
+    await waitFor(() => {
+      const buttons = activeView('.local-file-tasks').getAllByText('打开报告', { selector: 'button' });
+      expect(buttons).toHaveLength(2);
+      for (const button of buttons) {
+        expect(button).toHaveRole('button');
+        expect(button).toHaveAccessibleName('打开报告');
+        expect(button).toBeVisible();
+      }
+    }, { timeout: 10000 });
     expect(requests.filter(r => r.type === 'parse-netlog')).toHaveLength(1);
     expect(requests.filter(r => r.type === 'parse-har')).toHaveLength(1);
   }, 20000);
@@ -1861,17 +1920,19 @@ describe('G-APP-004 real App entry → production Worker', () => {
     }
   }, 60000);
 
-  it('WP06 real NetLog entries preserve Dataset IDs, byte evidence, source return context and expert exports', async () => {
+  // Each scenario builds a fresh Dataset through the production Worker, keeping
+  // navigation state local while bounding the cost of any single Jest case.
+  const withWp06Dataset = async (run: (context: {
+    view: ReturnType<typeof render>;
+    sidebar: ReturnType<typeof within>;
+    analysisId: string;
+    go: (hash: string) => Promise<void>;
+  }) => Promise<void>) => {
     const media = jest.spyOn(window, 'matchMedia').mockImplementation(query => ({
       matches: query === '(min-width: 1152px)', media: query, onchange: null,
       addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {},
       dispatchEvent: () => false,
     }));
-    const blobs: Blob[] = [];
-    const originalCreate = URL.createObjectURL, originalRevoke = URL.revokeObjectURL;
-    URL.createObjectURL = jest.fn(blob => { blobs.push(blob as Blob); return 'blob:wp06'; });
-    URL.revokeObjectURL = jest.fn();
-    const anchor = jest.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     const go = async (hash: string) => {
       // Old hashes are resolved at App entry; exercise their actual controls
       // here without inventing a live hashchange router.
@@ -1900,6 +1961,14 @@ describe('G-APP-004 real App entry → production Worker', () => {
         r.type === 'success' && r.resultType === 'netlog-dataset');
       const analysisId = (indexed?.payload as { analysisId: string }).analysisId;
       expect(analysisId).toBeTruthy();
+      await run({ view, sidebar, analysisId, go });
+    } finally {
+      media.mockRestore();
+    }
+  };
+
+  it('WP06 Dataset navigation preserves event evidence and source return context', async () => {
+    await withWp06Dataset(async ({ view, sidebar, analysisId, go }) => {
       for (const name of ['诊断概览', '请求生命周期', '证据链', '专家分析', '原始证据', '事件列表', 'Source Chain', 'DNS / Resolver', '代理 / PAC', 'SSL / TLS', 'HTTP/2 / QUIC', 'Sockets / 缓存']) {
         expect(sidebar.getByRole('button', { name })).toBeInTheDocument();
       }
@@ -1960,12 +2029,18 @@ describe('G-APP-004 real App entry → production Worker', () => {
       expect(requests.some(r => r.type === 'get-netlog-event-detail' && r.payload.eventId === 20)).toBe(true);
       fireEvent.keyDown(detail, { key: 'Escape' });
       await waitFor(() => expect(within(row).getByRole('button', { name: /查\s*看/ })).toHaveFocus());
+    });
+  }, 120000);
 
+  it('WP06 DNS state preserves source return context', async () => {
+    await withWp06Dataset(async ({ view, sidebar }) => {
       fireEvent.click(sidebar.getByRole('button', { name: 'DNS / Resolver' }));
       expect(sidebar.getByRole('button', { name: 'DNS / Resolver' })).toHaveAttribute('aria-current', 'page');
       await screen.findByText('DNS task results');
       fireEvent.click(findContractElement<HTMLElement>(view.container, '.ant-pagination-item-2')!);
       await waitFor(() => expect(requests.some(r => r.type === 'get-netlog-dns-state' && r.payload.statePage?.pages.taskResults === 2)).toBe(true));
+      await waitFor(() => expect(responses.some(r => r.type === 'success' && r.resultType === 'netlog-dns-state'
+        && JSON.stringify(r.payload).includes('"sourceId":158'))).toBe(true));
       const dnsSource = (await activeView('.netlog-network-state-panel').findAllByRole('button', { name: 'source#158' }))[0];
       await userEvent.click(dnsSource);
       await screen.findByPlaceholderText('sourceId');
@@ -1975,19 +2050,34 @@ describe('G-APP-004 real App entry → production Worker', () => {
       await activeView('.netlog-network-state-panel').findAllByRole('button', { name: 'source#158' });
       expect(window.location.hash).toBe('#netlog/expert/network-state');
       expect(findContractElement(view.container, '.ant-pagination-item-active')?.getAttribute('title')).toBe('2');
+    });
+  }, 120000);
+
+  it.each([
+    { name: 'proxy, sockets and cache', checks: [
+      ['代理 / PAC', 'netlog-proxy-state', 'proxy.example.test'],
+      ['Sockets', 'netlog-sockets-state', '"sourceId":70'],
+      ['Cache', 'netlog-cache-state', '"sourceId":7'],
+    ] },
+    { name: 'protocols and stream pool', checks: [
+      ['HTTP/2', 'netlog-http2-state', '"sourceId":80'],
+      ['QUIC', 'netlog-quic-state', '"sourceId":90'],
+      ['Alt-Svc', 'netlog-alt-svc-state', 'example.test'],
+      ['Stream Pool', 'netlog-stream-pool-state', '"sourceId":100'],
+    ] },
+    { name: 'reporting, modules and prerender', checks: [
+      ['Reporting', 'netlog-reporting-state', '"sourceId":120'],
+      ['Modules', 'netlog-modules-state', 'synthetic-module'],
+      ['Prerender', 'netlog-prerender-state', '"sourceId":140'],
+    ] },
+  ])('WP06 expert state responses preserve Dataset evidence for $name', async ({ checks }) => {
+    await withWp06Dataset(async ({ sidebar }) => {
       const stateResponses = responses;
-      for (const [label, resultType, marker] of [
-        ['DNS', 'netlog-dns-state', '"sourceId":158'], ['代理 / PAC', 'netlog-proxy-state', 'proxy.example.test'],
-        ['Sockets', 'netlog-sockets-state', '"sourceId":70'], ['Cache', 'netlog-cache-state', '"sourceId":7'],
-        ['HTTP/2', 'netlog-http2-state', '"sourceId":80'], ['QUIC', 'netlog-quic-state', '"sourceId":90'],
-        ['Alt-Svc', 'netlog-alt-svc-state', 'example.test'], ['Stream Pool', 'netlog-stream-pool-state', '"sourceId":100'],
-        ['Reporting', 'netlog-reporting-state', '"sourceId":120'], ['Modules', 'netlog-modules-state', 'synthetic-module'],
-        ['Prerender', 'netlog-prerender-state', '"sourceId":140'],
-      ]) {
+      for (const [label, resultType, marker] of checks) {
         // This is handler/Worker evidence in JSDOM; physical pointer hit
         // testing belongs to the separate desktop-browser acceptance.
         const sidebarLabels: Record<string, string> = {
-          DNS: 'DNS / Resolver', Sockets: 'Sockets / 缓存', 'HTTP/2': 'HTTP/2 / QUIC',
+          Sockets: 'Sockets / 缓存', 'HTTP/2': 'HTTP/2 / QUIC',
         };
         const controls = label === 'QUIC' || label === 'Cache'
           ? within(screen.getByRole('group', { name: '当前模块视图' }))
@@ -1999,6 +2089,11 @@ describe('G-APP-004 real App entry → production Worker', () => {
         if (response?.type !== 'success') throw new Error('Expert state response missing');
         expect(JSON.stringify(response.payload)).toContain(marker);
       }
+    });
+  }, 120000);
+
+  it('WP06 expert pages remain reachable', async () => {
+    await withWp06Dataset(async ({ sidebar, go }) => {
       await go('#netlog/expert/timeline');
       await screen.findByLabelText('选择 Timeline 时间窗口');
       await go('#ssl-protocol');
@@ -2011,30 +2106,41 @@ describe('G-APP-004 real App entry → production Worker', () => {
       expect(sidebar.getByRole('button', { name: '完整诊断报告' })).toHaveAttribute('aria-current', 'page');
       await go('#raw-evidence');
       await screen.findByText(/NetLog Dataset Raw Evidence/);
-      await go('#netlog/expert/data-loaded');
-      await screen.findByText('Dataset 已接管专家证据视图');
-      for (const label of ['JSON 数据', 'CSV 请求列表', '专家证据包']) {
-        await userEvent.click(activeView('.result-navigation__actions').getByRole('button', { name: /导出报告/ }));
-        const menuItem = await screen.findByRole('menuitem', { name: new RegExp(label) });
-        await waitFor(() => expect(findContractAncestor(menuItem, '.ant-dropdown')).not.toHaveClass('ant-dropdown-hidden'));
-        fireEvent.click(menuItem);
-        const preview = await screen.findByRole('dialog', { name: /导出预览/ }, { timeout: 15000 });
-        expect(preview.textContent).toContain(label === '专家证据包' ? '完整专家证据包' : label === 'JSON 数据' ? 'JSON' : 'CSV');
-        await userEvent.click(within(preview).getByRole('button', { name: /下载/ }));
-        const text = await readFile(blobs[blobs.length - 1] as File);
-        const exportMatches = label === 'JSON 数据'
-          ? JSON.parse(text).overview.totalEvents === 265
-          : label === 'CSV 请求列表'
-            ? text.includes('example.test/wp06')
-            : ['Dataset 状态：ready', 'DNS', 'QUIC', 'HTTP/2', 'Sockets', 'Cache', 'Timeline', 'Modules', 'Prerender',
-              String(maskEvidenceValue(analysisId)), 'dns-9.example.test'].every(marker => text.includes(marker));
-        expect(exportMatches).toBe(true);
-        await userEvent.click(within(preview).getByRole('button', { name: /取\s*消/ }));
-        await waitFor(() => expect(screen.queryByRole('dialog', { name: /导出预览/ })).toBeNull());
-      }
-      expect(mockClient.getWorkerResourceState(analysisId)).toBe('available');
+    });
+  }, 120000);
+
+  it('WP06 Dataset exports preserve expert evidence', async () => {
+    const blobs: Blob[] = [];
+    const originalCreate = URL.createObjectURL, originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = jest.fn(blob => { blobs.push(blob as Blob); return 'blob:wp06'; });
+    URL.revokeObjectURL = jest.fn();
+    const anchor = jest.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    try {
+      await withWp06Dataset(async ({ analysisId, go }) => {
+        await go('#netlog/expert/data-loaded');
+        await screen.findByText('Dataset 已接管专家证据视图');
+        for (const label of ['JSON 数据', 'CSV 请求列表', '专家证据包']) {
+          await userEvent.click(activeView('.result-navigation__actions').getByRole('button', { name: /导出报告/ }));
+          const menuItem = await screen.findByRole('menuitem', { name: new RegExp(label) });
+          await waitFor(() => expect(findContractAncestor(menuItem, '.ant-dropdown')).not.toHaveClass('ant-dropdown-hidden'));
+          fireEvent.click(menuItem);
+          const preview = await screen.findByRole('dialog', { name: /导出预览/ }, { timeout: 15000 });
+          expect(preview.textContent).toContain(label === '专家证据包' ? '完整专家证据包' : label === 'JSON 数据' ? 'JSON' : 'CSV');
+          await userEvent.click(within(preview).getByRole('button', { name: /下载/ }));
+          const text = await readFile(blobs[blobs.length - 1] as File);
+          const exportMatches = label === 'JSON 数据'
+            ? JSON.parse(text).overview.totalEvents === 265
+            : label === 'CSV 请求列表'
+              ? text.includes('example.test/wp06')
+              : ['Dataset 状态：ready', 'DNS', 'QUIC', 'HTTP/2', 'Sockets', 'Cache', 'Timeline', 'Modules', 'Prerender',
+                String(maskEvidenceValue(analysisId)), 'dns-9.example.test'].every(marker => text.includes(marker));
+          expect(exportMatches).toBe(true);
+          await userEvent.click(within(preview).getByRole('button', { name: /取\s*消/ }));
+          await waitFor(() => expect(screen.queryByRole('dialog', { name: /导出预览/ })).toBeNull());
+        }
+        expect(mockClient.getWorkerResourceState(analysisId)).toBe('available');
+      });
     } finally {
-      media.mockRestore();
       anchor.mockRestore();
       URL.createObjectURL = originalCreate;
       URL.revokeObjectURL = originalRevoke;

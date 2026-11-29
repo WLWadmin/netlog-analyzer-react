@@ -407,8 +407,18 @@ it('keeps complete pagination and traverses the actual column sort across page b
   const first = screen.getByRole('row', { name: /request-50/ });
   fireEvent.keyDown(first, { key: 'ArrowDown' });
   await waitFor(() => expect(screen.getByRole('row', { name: /request-49/ })).toHaveFocus());
-  fireEvent.keyDown(screen.getByRole('row', { name: /request-49/ }), { key: 'End' });
-  await waitFor(() => expect(screen.getByRole('row', { name: /request-0/ })).toHaveFocus());
+  const row = screen.getByRole('row', { name: /request-49/ });
+  // A frame can run before React commits the destination page.
+  const frame = jest.spyOn(window, 'requestAnimationFrame').mockImplementationOnce(callback => {
+    callback(0);
+    return 0;
+  });
+  try {
+    fireEvent.keyDown(row, { key: 'End' });
+  } finally {
+    frame.mockRestore();
+  }
+  expect(screen.getByRole('row', { name: /request-0/ })).toHaveFocus();
   fireEvent.mouseDown(mode);
   fireEvent.click(await screen.findByText('连续滚动', { selector: '.ant-select-item-option-content' }));
   expect(screen.getByText('request-50')).toBeInTheDocument();

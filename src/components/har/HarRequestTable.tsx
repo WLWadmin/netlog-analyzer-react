@@ -190,6 +190,16 @@ const HarRequestTable: React.FC<HarRequestTableProps> = ({ result, statusFilter,
   const [detailOpen, setDetailOpen] = useState(false);
   const [revealRequestId, setRevealRequestId] = useState<number | null>(null);
   const detailTriggerRef = useRef<HTMLElement | null>(null);
+  const pagedFocusRequestId = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const requestId = pagedFocusRequestId.current;
+    if (requestId === null) return;
+    pagedFocusRequestId.current = null;
+    const row = tableContainer.current?.querySelector<HTMLElement>(`.ant-table-row[data-row-key="${requestId}"]`);
+    if (!row) return;
+    detailTriggerRef.current = row;
+    row.focus({ preventScroll: true });
+  }, [page]);
   const detailSlot = useContext(WorkbenchDetailContext);
   const detailId = useId();
   const setDetailSlotOpen = detailSlot?.setOpen;
@@ -1242,11 +1252,20 @@ const HarRequestTable: React.FC<HarRequestTableProps> = ({ result, statusFilter,
                 const targetRecord = keyboardEntries[targetIndex];
                 event.preventDefault();
                 setSelected(targetRecord);
+                if (listMode === 'paged') {
+                  const targetPage = Math.floor(targetIndex / pageSize) + 1;
+                  if (targetPage !== page) {
+                    // Focus after React commits the destination rows.
+                    pagedFocusRequestId.current = targetRecord.id;
+                    setPage(targetPage);
+                    return;
+                  }
+                } else {
+                  tableRef.current?.scrollTo({ key: targetRecord.id });
+                }
                 const targetRow = tableContainer.current
                   ?.querySelector<HTMLElement>(`.ant-table-row[data-row-key="${targetRecord.id}"]`);
                 if (targetRow) detailTriggerRef.current = targetRow;
-                if (listMode === 'paged') setPage(Math.floor(targetIndex / pageSize) + 1);
-                else tableRef.current?.scrollTo({ key: targetRecord.id });
                 const focusTarget = () => {
                   const targetRow = tableContainer.current
                     ?.querySelector<HTMLElement>(`.ant-table-row[data-row-key="${targetRecord.id}"]`);
