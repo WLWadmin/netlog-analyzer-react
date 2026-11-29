@@ -31,7 +31,8 @@ function netlog(sessionId = 'N'): RelationshipSource {
 
 function choose(panel: HTMLElement, label: string, source: RelationshipSource) {
   const group = within(panel).getByRole('radiogroup', { name: label });
-  fireEvent.click(within(group).getByRole('radio', { name: `${source.name} · ${source.sessionId} · ${source.identity.fileKey} / r${source.identity.fileRevision}` }));
+  const option = within(group).getByLabelText(`${source.name} · ${source.sessionId} · ${source.identity.fileKey} / r${source.identity.fileRevision}`);
+  fireEvent.click(option);
 }
 
 describe('WP09 explicit file relationships', () => {
@@ -145,14 +146,14 @@ describe('WP09 explicit file relationships', () => {
     const panel = screen.getByRole('region', { name: '文件关系与 A/B' });
     fireEvent.click(within(panel).getByText('发起 A/B'));
     const drawer = screen.getByRole('dialog', { name: '发起 A/B 对比' });
-    fireEvent.click(within(drawer).getByRole('radio', { name: mode }));
+    fireEvent.click(within(drawer).getByLabelText(mode));
     if (mode === 'Combined') {
-      choose(panel, '正常侧 HAR', a);
-      choose(panel, '异常侧 HAR', b);
+      choose(drawer, '正常侧 HAR', a);
+      choose(drawer, '异常侧 HAR', b);
     }
-    choose(panel, '正常侧 NetLog', n);
-    choose(panel, '异常侧 NetLog', m);
-    fireEvent.click(within(panel).getByRole('button', { name: '发起 A/B 对比' }));
+    choose(drawer, '正常侧 NetLog', n);
+    choose(drawer, '异常侧 NetLog', m);
+    fireEvent.click(within(drawer).getByRole('button', { name: '发起 A/B 对比' }));
     fireEvent.click(await within(panel).findByText(`双侧请求事实（${mode === 'Combined' ? 4 : 2} 项）`));
     const baseline = within(panel).getByRole('region', { name: '正常侧 NetLog' });
     const current = within(panel).getByRole('region', { name: '异常侧 NetLog' });

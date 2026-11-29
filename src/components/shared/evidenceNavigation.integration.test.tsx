@@ -308,8 +308,9 @@ it('original HAR diagnosis entry opens the exact request and restores filters, h
 });
 
 it('original NetLog diagnosis request entry preserves its own filters and sort without selecting the same HAR local ID', async () => {
-  // A virtual list must overflow its 600px viewport before it can scroll.
-  const data = fixtures(false, 40);
+  // Keep just enough rows to overflow the virtual viewport while exercising
+  // scroll restoration; the request ID collision is covered by the first row.
+  const data = fixtures(false, 20);
   const { container } = render(<NavigationProvider><Harness data={data} initial="netlog" /></NavigationProvider>);
   const search = screen.getByLabelText('搜索 NetLog 请求');
   fireEvent.change(search, { target: { value: 'netlog-' } });

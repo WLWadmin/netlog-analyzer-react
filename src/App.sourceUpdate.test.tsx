@@ -8,6 +8,7 @@ import { TextEncoder, TextDecoder } from 'util';
 import { act, cleanup, fireEvent, render as renderWithHost, screen, waitFor, within } from '@testing-library/react';
 import { createCache, StyleProvider } from '@ant-design/cssinjs';
 import userEvent from '@testing-library/user-event';
+import { message } from 'antd';
 import App from './App';
 import type * as Client from './workers/workerClient';
 import type { WorkerRequest, WorkerResponse } from './workers/protocols';
@@ -54,11 +55,15 @@ Object.defineProperty(global, 'TextEncoder', { configurable: true, value: TextEn
 Object.defineProperty(global, 'TextDecoder', { configurable: true, value: TextDecoder });
 // AntD select dismissal uses this browser host API, which JSDOM does not supply.
 beforeAll(() => {
+  // No test in this suite exercises message auto-dismiss. Keep the real
+  // messages visible without their per-frame progress timer until cleanup.
+  message.config({ duration: 0 });
   Object.defineProperty(window, 'MessageChannel', { configurable: true, value: class {
     port1: { onmessage?: () => void } = {};
     port2 = { postMessage: () => setTimeout(() => this.port1.onmessage?.(), 0) };
   } });
 });
+afterAll(() => { message.config({ duration: undefined }); });
 jest.mock('./workers/workerClient', () => new Proxy({ __esModule: true }, {
   get: (_target, key) => key === '__esModule' ? true : key === 'then' ? undefined : (...args: unknown[]) =>
     Reflect.apply(Reflect.get(mockClient, key), mockClient, args),
@@ -431,9 +436,11 @@ describe('G-APP-004 real App entry → production Worker', () => {
     mockClient = exports as typeof Client;
     recordWorkerTiming('setup:client-ready', undefined, setupTest);
     thread.on('exit', () => errorListener?.(new ErrorEvent('error', { message: 'test Worker disposed' })));
-    // Exercise real recovery without waiting three 60s RPC deadlines in each test.
+    // Expire deliberately dropped replies quickly. Once replies are allowed,
+    // keep the production deadline so the real Worker can finish inspection.
     const commit = mockClient.commitRawReplacementInWorker;
-    mockClient.commitRawReplacementInWorker = (result, options) => commit(result, { ...options, timeout: 40 });
+    mockClient.commitRawReplacementInWorker = (result, options) =>
+      commit(result, dropReceipts ? { ...options, timeout: 40 } : options);
     recordWorkerTiming('setup:complete', undefined, setupTest);
   });
 
@@ -445,6 +452,9 @@ describe('G-APP-004 real App entry → production Worker', () => {
         el => ({ id: el.dataset.localSession, hidden: el.hidden, tasks: !!findContractElement(el, '.local-file-tasks') })),
     });
     cleanup();
+    // AntD's static messages live outside the rendered App and keep their
+    // animation-frame timers after unmount unless explicitly destroyed.
+    await act(async () => { message.destroy(); await Promise.resolve(); });
     recordWorkerTiming('cleanup:dom-complete');
     styleHost.remove();
     fourPathMedia?.mockRestore();
@@ -471,9 +481,9 @@ describe('G-APP-004 real App entry → production Worker', () => {
   }
 
   async function appendIndependent(text: string, name: string) {
-    await userEvent.click(within(findContractElement<HTMLElement>(document, '.local-session-switcher')!).getByRole('button', { name: '首页与文件任务' }));
+    fireEvent.click(within(findContractElement<HTMLElement>(document, '.local-session-switcher')!).getByRole('button', { name: '首页与文件任务' }));
     const tasks = within(findContractElement<HTMLElement>(document, '[data-local-session]:not([hidden]) .local-file-tasks')!);
-    await userEvent.click(tasks.getByRole('button', { name: '独立追加文件' }));
+    fireEvent.click(tasks.getByRole('button', { name: '独立追加文件' }));
     await userEvent.upload(screen.getByLabelText('选择独立任务文件'), new File([text], name));
   }
 
@@ -1519,9 +1529,12 @@ describe('G-APP-004 real App entry → production Worker', () => {
     fireEvent.click(within(relationshipPicker('关联 HAR')).getByRole('radio'));
     fireEvent.click(within(relationshipPicker('关联 NetLog')).getByRole('radio'));
     const conditionRadios = condition === 'unknown' ? [] : within(findContractElement<HTMLElement>(view.container, '.comparison-conditions')!)
-      .getAllByRole('radio', { name: condition === 'same' ? '一致' : '不同' });
+      .getAllByLabelText(condition === 'same' ? '一致' : '不同');
     expect(conditionRadios).toHaveLength(condition === 'unknown' ? 0 : 6);
-    conditionRadios.forEach(radio => fireEvent.click(radio));
+    conditionRadios.forEach(radio => {
+      fireEvent.click(radio);
+      expect(radio).toBeChecked();
+    });
     fireEvent.click(panel.getByRole('button', { name: '建立 Combined 关系' }));
     panel = within(findContractElement<HTMLElement>(view.container, '.file-relationships-workbench')!);
     fireEvent.click(await panel.findByText('IT / 研发信息（小白无需查看）'));
@@ -2690,8 +2703,20 @@ describe('G-APP-004 real App entry → production Worker', () => {
     if (kind === 'har') await verifyNetLogExportRemainsAvailable();
     const count = requests.filter(r => r.type === 'parse-har' || r.type === 'parse-netlog').length;
     dropReceipts = false;
+    const accepted = new Promise<void>(resolve => {
+      const onMessage = (response: WorkerResponse) => {
+        if (response.type !== 'raw-replacement-receipt' || response.receipt.state !== 'committed'
+          || !requests.some(r => r.type === 'raw-replacement-control' && r.payload.action === 'accept' && r.id === response.id)) return;
+        thread.off('message', onMessage);
+        resolve();
+      };
+      thread.on('message', onMessage);
+    });
     await userEvent.click(activeView('.app-content > [role="status"]').getByRole('button', { name: '核对更新结果' }));
-    await waitFor(() => expect(screen.queryByText(/更新结果尚未确认/)).toBeNull());
+    // Wait for the original transaction's acceptance before reading UI and resource state.
+    await act(async () => { await accepted; });
+    expect(screen.queryByRole('button', { name: '核对更新结果' })).toBeNull();
+    expect(screen.queryByText(/更新结果尚未确认/)).toBeNull();
     expect(requests.filter(r => r.type === 'parse-har' || r.type === 'parse-netlog')).toHaveLength(count);
     const controls = requests.filter((r): r is Extract<WorkerRequest, { type: 'raw-replacement-control' }> =>
       r.type === 'raw-replacement-control');
