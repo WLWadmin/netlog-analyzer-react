@@ -838,7 +838,6 @@ describe('G-APP-004 real App entry → production Worker', () => {
   }, 45000);
 
   it('WP09 real independent HAR A/B preserves both Worker origins and routes identical request IDs to the selected side', async () => {
-    mockRealHarPage = true;
     const text = JSON.stringify({ log: { version: '1.2', creator: { name: 'synthetic', version: '1' }, entries: [{
       startedDateTime: '2026-07-12T00:00:01.000Z', time: 100,
       request: { method: 'GET', url: 'https://example.test/shared', headers: [] },
@@ -847,14 +846,14 @@ describe('G-APP-004 real App entry → production Worker', () => {
     }], comment: 'normal-file' } });
     const view = render(<App />);
     await userEvent.upload(findContractElement<HTMLInputElement>(view.container, 'input[type=file]')!, new File([text], 'same.har'));
-    await screen.findByText('请求概览', { selector: 'strong' }, { timeout: 10000 });
+    await screen.findByText('HAR 原页', {}, { timeout: 10000 });
     await appendIndependent(text.replace('normal-body', 'abnormal-body').replace('normal-file', 'abnormal-file'), 'same.har');
     await waitFor(() => expect(responses.filter(r => r.type === 'success' && r.resultType === 'har')).toHaveLength(2));
-    await userEvent.click(await activeView('.analysis-progress-actions').findByRole('button', { name: '立即查看结果' }));
+    fireEvent.click(await activeView('.analysis-progress-actions').findByRole('button', { name: '立即查看结果' }));
     const parsed = responses.filter((r): r is Extract<WorkerResponse, { type: 'success' }> => r.type === 'success' && r.resultType === 'har');
     const homeButton = await activeView('.local-session-switcher').findByRole('button', { name: '首页与文件任务' });
     await waitFor(() => expect(homeButton).toBeEnabled());
-    await userEvent.click(homeButton);
+    fireEvent.click(homeButton);
     const panel = findContractElement<HTMLElement>(view.container, '.file-relationships-workbench')!;
     let relation = within(panel);
     fireEvent.click(activeView('.home-file-rail').getByRole('button', { name: '发起 A/B' }));
@@ -867,15 +866,33 @@ describe('G-APP-004 real App entry → production Worker', () => {
     fireEvent.click(await relation.findByText('双侧请求事实（2 项）', {}, { timeout: 10000 }));
     const baseline = findContractAncestor(relation.getByRole('heading', { name: '正常侧 HAR' }), 'section')!;
     const current = findContractAncestor(relation.getByRole('heading', { name: '异常侧 HAR' }), 'section')!;
-    fireEvent.click(within(baseline).getByRole('button', { name: '定位原请求 #0' }));
+    const baselineRequest = findContractAncestor(within(baseline).getByText('定位原请求 #0'), 'button')!;
+    expect(baselineRequest).toHaveRole('button');
+    expect(baselineRequest).toHaveAccessibleName('定位原请求 #0');
+    expect(baselineRequest).toBeVisible();
+    // Exercise the real HAR page when comparison navigation enters it.
+    mockRealHarPage = true;
+    fireEvent.click(baselineRequest);
     await waitFor(() => expect(findContractElement(view.container, '[data-local-session="current"]')).not.toHaveAttribute('hidden'));
     expect(window.location.hash).toBe('#har/requests');
     expect(await mockClient.getHarResponseBodyInWorker(parsed[0].rawDataId!, 0)).toMatchObject({ text: 'normal-body' });
-    fireEvent.click(within(findContractElement<HTMLElement>(document, '.relationship-return')!).getByRole('button', { name: '返回关系结果并恢复原文件位置' }));
-    fireEvent.click(within(current).getByRole('button', { name: '定位原请求 #0' }));
+    const returnToRelationship = () => {
+      const button = findContractAncestor(within(findContractElement<HTMLElement>(document, '.relationship-return')!)
+        .getByText('返回关系结果并恢复原文件位置'), 'button')!;
+      expect(button).toHaveRole('button');
+      expect(button).toHaveAccessibleName('返回关系结果并恢复原文件位置');
+      expect(button).toBeVisible();
+      fireEvent.click(button);
+    };
+    returnToRelationship();
+    const currentRequest = findContractAncestor(within(current).getByText('定位原请求 #0'), 'button')!;
+    expect(currentRequest).toHaveRole('button');
+    expect(currentRequest).toHaveAccessibleName('定位原请求 #0');
+    expect(currentRequest).toBeVisible();
+    fireEvent.click(currentRequest);
     await waitFor(() => expect(findContractElement(view.container, '[data-local-session="file-session-1"]')).not.toHaveAttribute('hidden'));
     expect(await mockClient.getHarResponseBodyInWorker(parsed[1].rawDataId!, 0)).toMatchObject({ text: 'abnormal-body' });
-    fireEvent.click(within(findContractElement<HTMLElement>(document, '.relationship-return')!).getByRole('button', { name: '返回关系结果并恢复原文件位置' }));
+    returnToRelationship();
     fireEvent.click(relation.getByRole('button', { name: '结束 A/B 对比' }));
     expect(requests.slice(beforeRequests).some(r => r.type === 'parse-har' || r.type === 'release-raw-data')).toBe(false);
     expect(await mockClient.getRawValueInWorker(parsed[0].rawDataId!, 'log.comment')).toMatchObject({ text: 'normal-file' });
@@ -1396,17 +1413,27 @@ describe('G-APP-004 real App entry → production Worker', () => {
     // Remove the other waiting files so the retained file can run next without
     // consuming the production source budget on unrelated fixture reports.
     const waitingTasks = activeViewElement('.local-file-tasks');
-    for (let index = 1; index < 32; index++) {
-      // Keep real clicks and names while avoiding repeated ancestor visibility
-      // scans across the 32 retained task rows after each cancellation.
-      const cancel = within(findContractAncestor(within(waitingTasks).getByText(`full-${index}.json`), 'li')!)
-        .getByText('取消任务', { selector: 'button' });
-      expect(cancel).toHaveRole('button');
-      expect(cancel).toHaveAccessibleName('取消任务');
-      fireEvent.click(cancel);
-    }
+    // Batch the real cancellation clicks so React commits the 31 independent
+    // task updates together instead of repeatedly rendering the whole queue.
+    act(() => {
+      for (let index = 1; index < 32; index++) {
+        const cancel = within(findContractAncestor(within(waitingTasks).getByText(`full-${index}.json`), 'li')!)
+          .getByText('取消任务', { selector: 'button' });
+        expect(cancel).toHaveRole('button');
+        expect(cancel).toHaveAccessibleName('取消任务');
+        fireEvent.click(cancel);
+      }
+    });
     act(() => heldParse?.());
-    await waitFor(() => expect(activeView('.local-file-tasks').getAllByRole('button', { name: '打开报告' })).toHaveLength(2), { timeout: 10000 });
+    await waitFor(() => {
+      const buttons = activeView('.local-file-tasks').getAllByText('打开报告', { selector: 'button' });
+      expect(buttons).toHaveLength(2);
+      for (const button of buttons) {
+        expect(button).toHaveRole('button');
+        expect(button).toHaveAccessibleName('打开报告');
+        expect(button).toBeVisible();
+      }
+    }, { timeout: 10000 });
     expect(requests.filter(r => r.type === 'parse-netlog')).toHaveLength(1);
     expect(requests.filter(r => r.type === 'parse-har')).toHaveLength(1);
   }, 20000);

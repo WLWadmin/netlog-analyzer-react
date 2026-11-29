@@ -307,7 +307,7 @@ it('original HAR diagnosis entry opens the exact request and restores filters, h
   expect(layoutElement<HTMLElement>(container, '.ant-table-body')?.scrollLeft).toBe(37);
 });
 
-it('original NetLog diagnosis request entry preserves its own filters and sort without selecting the same HAR local ID', async () => {
+it('original NetLog diagnosis request entry restores its own filters, sort, scroll and focus without selecting the same HAR local ID', async () => {
   // Keep just enough rows to overflow the virtual viewport while exercising
   // scroll restoration; the request ID collision is covered by the first row.
   const data = fixtures(false, 20);
@@ -326,6 +326,30 @@ it('original NetLog diagnosis request entry preserves its own filters and sort w
   await screen.findByRole('complementary', { name: '请求耗时详情' });
   expect(screen.getAllByText('https://example.test/netlog-1').length).toBeGreaterThan(0);
   expect(screen.queryByText('HAR original ID 1')).toBeNull();
+  fireEvent.click(screen.getByText('返回原位置'));
+  fireEvent.click(screen.getByText('原列表'));
+  await waitFor(() => expect(screen.getByLabelText('搜索 NetLog 请求')).toHaveValue('netlog-'));
+  expect(screen.getAllByRole('columnheader').some(header => ['ascending', 'descending'].includes(header.getAttribute('aria-sort') ?? ''))).toBe(true);
+  await waitFor(() => expect(screen.getByLabelText('搜索 NetLog 请求')).toHaveFocus());
+  expect(layoutElement<HTMLElement>(container, '.ant-table-tbody-virtual-holder')?.scrollTop).toBe(45);
+  expect(layoutElement<HTMLElement>(container, '.ant-table-tbody-virtual-holder')?.scrollLeft).toBe(23);
+});
+
+it('original NetLog request source trace returns through another file without losing the original request state', async () => {
+  const data = fixtures(false, 20);
+  const { container } = render(<NavigationProvider><Harness data={data} initial="netlog" /></NavigationProvider>);
+  const search = screen.getByLabelText('搜索 NetLog 请求');
+  fireEvent.change(search, { target: { value: 'netlog-' } });
+  fireEvent.click(screen.getAllByText('耗时', { selector: '.ant-table-column-title' })[0]);
+  const body = layoutElement<HTMLElement>(container, '.ant-table-tbody-virtual-holder');
+  if (!body) throw new Error('Original NetLog virtual table scroll container missing');
+  body.scrollTop = 45;
+  body.scrollLeft = 23;
+  fireEvent.scroll(body);
+  act(() => search.focus());
+  fireEvent.click(screen.getByText('诊断页'));
+  fireEvent.click(screen.getByRole('button', { name: /查看 NetLog 请求/ }));
+  await screen.findByRole('complementary', { name: '请求耗时详情' });
   jest.mocked(queryNetlogEventsInWorker).mockImplementation(async request => ({
     analysisId: request.analysisId, page: 1, pageSize: 100, total: 0, rows: [],
   }));
