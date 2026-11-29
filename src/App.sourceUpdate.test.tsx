@@ -587,13 +587,20 @@ describe('G-APP-004 real App entry → production Worker', () => {
     expect(await screen.findByLabelText('NetLog 请求瀑布列表')).toHaveTextContent('总耗时未知');
   }, 25000);
 
-  it('four-path exact Event ID edits, Back restoration and direct expert performance entry', async () => {
-    const { view, sidebar } = await loadFourPathFixture(exactFilterFixture());
+  it('four-path direct expert performance entry with exact Event ID fixture', async () => {
+    const { sidebar } = await loadFourPathFixture(exactFilterFixture());
     await startFourPathDataset(sidebar);
     fireEvent.click(within(sidebar).getByRole('button', { name: '性能分析' }));
     await screen.findByText('请求耗时统计');
     recordFourPathEvidence('exact-expert-entry', { hash: window.location.hash,
       performanceText: findContractElement(document, '.netlog-workbench-content')?.textContent });
+    expect(window.location.hash).toBe('#netlog/expert/performance');
+    expect(screen.getByRole('button', { name: '打开请求 #7 生命周期详情' })).toHaveTextContent('150ms');
+  }, 25000);
+
+  it('four-path exact Event ID edits and Back restoration', async () => {
+    const { view, sidebar } = await loadFourPathFixture(exactFilterFixture());
+    await startFourPathDataset(sidebar);
     fireEvent.click(within(sidebar).getByRole('button', { name: '事件列表' }));
     await screen.findByText('Dataset Events');
     await waitFor(() => expect(findContractElement(view.container, 'tr[data-row-key="5"]')).not.toBeNull());
@@ -1215,7 +1222,7 @@ describe('G-APP-004 real App entry → production Worker', () => {
     await waitFor(() => expect(activeView('.local-file-tasks').getAllByText('已取消')).toHaveLength(2));
   }, 10000);
 
-  it('DISC queue large homepage drop rejects overflow once and admits only an explicit retry', async () => {
+  async function startQueueEvidenceReports() {
     const view = render(<App />);
     const completedHar = JSON.parse(harText);
     completedHar.log.entries = [{
@@ -1231,6 +1238,11 @@ describe('G-APP-004 real App entry → production Worker', () => {
     holdNextParse = true;
     await appendIndependent(netlogText, 'active-A.json');
     await waitFor(() => expect(heldParse).toBeDefined());
+    return { view, original };
+  }
+
+  it('DISC queue large homepage drop rejects overflow once and admits only an explicit retry', async () => {
+    const { view, original } = await startQueueEvidenceReports();
     const files = Array.from({ length: 1000 }, (_, index) => new File([harText], `bulk-${index}.har`));
     const rejectedName = jest.spyOn(files[32], 'name', 'get');
     fireEvent.drop(findContractElement(view.container, '.analysis-progress-panel')!, { dataTransfer: { files } });
@@ -1258,6 +1270,12 @@ describe('G-APP-004 real App entry → production Worker', () => {
         .getByText('取消任务', { selector: 'button' }));
     act(() => { queuedCancelButtons.forEach(button => fireEvent.click(button)); });
     expect(activeView('.local-file-tasks').queryByText('排队中')).toBeNull();
+    expect(await mockClient.getRawValueInWorker(original.rawDataId!, 'log.comment')).toMatchObject({ text: '原 HAR' });
+    await finishQueueEvidenceNetlog(original.rawDataId!);
+  }, 20000);
+
+  it('DISC queue allows HAR evidence export while NetLog parsing is pending', async () => {
+    const { original } = await startQueueEvidenceReports();
     mockRealHarPage = true;
     fireEvent.click(within(findContractAncestor(activeView('.local-file-tasks').getByText('completed.har'), 'li')!).getByRole('button', { name: '打开报告' }));
     fireEvent.click(activeView('.result-workbench-sidebar').getByRole('button', { name: '请求详情' }));
@@ -1272,16 +1290,30 @@ describe('G-APP-004 real App entry → production Worker', () => {
     fireEvent.click(within(handoff).getByRole('button', { name: /取\s*消/ }));
     await waitFor(() => expect(screen.queryByLabelText('导出内容')).toBeNull());
     expect(await mockClient.getRawValueInWorker(original.rawDataId!, 'log.comment')).toMatchObject({ text: '原 HAR' });
-    fireEvent.click(activeView('.local-session-switcher').getByRole('button', { name: '首页与文件任务' }));
+    expect(requests.some(r => r.type === 'release-raw-data' && r.payload.rawDataId === original.rawDataId)).toBe(false);
+  }, 20000);
+
+  async function finishQueueEvidenceNetlog(harRawDataId: string) {
     act(() => heldParse?.());
-    const retainedTasks = within(activeViewElement('.local-file-tasks'));
-    const netlogTask = findContractAncestor(retainedTasks.getByText('active-A.json'), 'li')!;
-    const netlogReport = await within(netlogTask).findByRole('button', { name: '打开报告' }, { timeout: 10000 });
-    const originalTask = findContractAncestor(retainedTasks.getByText('completed.har'), 'li')!;
+    const netlogReport = await waitFor(() => {
+      const task = findContractAncestor(activeView('.local-file-tasks').getByText('active-A.json'), 'li')!;
+      return within(task).getByRole('button', { name: '打开报告' });
+    }, { timeout: 10000 });
+    const originalTask = findContractAncestor(activeView('.local-file-tasks').getByText('completed.har'), 'li')!;
     expect(within(originalTask).getByRole('button', { name: '打开报告' })).toBeEnabled();
     expect(requests.filter(r => r.type.startsWith('parse-'))).toHaveLength(2);
     const netlog = responses.find((r): r is Extract<WorkerResponse, { type: 'success' }> => r.type === 'success' && r.resultType === 'netlog')!;
     expect(await mockClient.getRawValueInWorker(netlog.rawDataId!, 'comment')).toMatchObject({ text: '原 NetLog' });
+    expect(requests.some(r => r.type === 'release-raw-data' && [harRawDataId, netlog.rawDataId].includes(r.payload.rawDataId))).toBe(false);
+    return { netlogReport, netlog };
+  }
+
+  it('DISC queue allows NetLog evidence export after parsing resumes', async () => {
+    const { original } = await startQueueEvidenceReports();
+    const harTask = findContractAncestor(activeView('.local-file-tasks').getByText('completed.har'), 'li')!;
+    fireEvent.click(within(harTask).getByRole('button', { name: '打开报告' }));
+    fireEvent.click(activeView('.local-session-switcher').getByRole('button', { name: '首页与文件任务' }));
+    const { netlogReport, netlog } = await finishQueueEvidenceNetlog(original.rawDataId!);
     fireEvent.click(netlogReport);
     fireEvent.mouseEnter(activeView('.result-navigation__actions').getByRole('button', { name: /导出报告/ }));
     fireEvent.click(await screen.findByRole('menuitem', { name: /JSON 数据/ }));
