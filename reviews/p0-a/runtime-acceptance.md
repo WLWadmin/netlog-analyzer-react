@@ -1,5 +1,7 @@
 # P0-A 最终运行验收报告
 
+这份记录对应早期匿名分享候选。按该版本复验时请使用 [撤销前的固定快照](https://github.com/WLWadmin/netlog-analyzer-react/tree/f4dd91380da343d97faa02a6f0ecae49dad2fe19/reviews/p0-a)。当前产品决定见[导出纠偏记录](diagnostic-export-restoration.md)。
+
 日期：2026-11-11。生产基线：`d45fd3a1a088fa12af1adf8dc15e0b874a1851ea`。[Draft PR #3](https://github.com/WLWadmin/netlog-analyzer-react/pull/3)。
 
 **REVIEW-C 已通过独立技术复核；P0-A 运行/发布验收仍 blocked。** 本轮完成安全条件内的补充检查并交付剩余人工清单，没有修改生产源码、JSON DTO、解析器、Worker、导航、诊断规则或其他 P0。不是 Ready/合并/部署建议。
