@@ -130,6 +130,9 @@ describe('TraceResultPage', () => {
 
     await userEvent.click(screen.getByRole('button', { name: '导出 Markdown' }));
     expect(mockDownloadTextFile).not.toHaveBeenCalled();
+    expect(screen.getByText('Markdown')).toBeInTheDocument();
+    expect(screen.getByText('当前 Trace 分析结果：诊断与性能报告')).toBeInTheDocument();
+    expect(screen.queryByText(/当前 NetLog 分析结果/)).toBeNull();
     await userEvent.click(screen.getByRole('button', { name: '下载文件' }));
     expect(mockBuildTraceMarkdownReport).toHaveBeenCalledWith(result);
     expect(mockDownloadTextFile).toHaveBeenCalledWith(
@@ -139,6 +142,7 @@ describe('TraceResultPage', () => {
     );
 
     await userEvent.click(screen.getByRole('button', { name: '导出 JSON' }));
+    expect(screen.getByText('当前 Trace 分析结果：结构化诊断数据')).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: '下载文件' }));
     expect(mockBuildTraceJsonExport).toHaveBeenCalledWith(result);
     expect(mockDownloadTextFile).toHaveBeenCalledWith(
@@ -168,9 +172,16 @@ describe('TraceResultPage', () => {
     expect(screen.getByText('12')).not.toBeNull();
     expect(screen.getByText('2.00 秒')).not.toBeNull();
     expect(screen.getByText('页面加载诊断暂不可用')).not.toBeNull();
-    expect(screen.getByText(/当前结论只基于本次录制窗口内的有限事实/)).not.toBeNull();
-    expect(screen.getByText('Trace 分析边界')).not.toBeNull();
     expect(screen.queryByRole('heading', { name: /根因/ })).toBeNull();
+  });
+
+  it('shows the analysis boundary only before the conclusion', () => {
+    const { rerender } = render(<TraceResultPage result={result} activeTab="conclusion" />);
+    expect(screen.getByText('Trace 分析边界')).toBeInTheDocument();
+    expect(screen.getByText(/当前结论只基于本次录制窗口内的有限事实/)).toBeInTheDocument();
+    rerender(<TraceResultPage result={result} activeTab="overview" />);
+    expect(screen.queryByText('Trace 分析边界')).not.toBeInTheDocument();
+    expect(screen.getByText('页面加载诊断暂不可用')).toBeInTheDocument();
   });
 
   it('按七路由展示结论、分类诊断和证据定位', () => {
@@ -181,11 +192,11 @@ describe('TraceResultPage', () => {
 
     rerender(<TraceResultPage result={result} activeTab="network" />);
     expect(screen.getByText('HTTP 错误 · request-1')).not.toBeNull();
-    expect(screen.queryByText('交互延迟候选')).toBeNull();
+    expect(screen.getByText('交互延迟候选')).not.toBeVisible();
 
     rerender(<TraceResultPage result={result} activeTab="interactions" />);
     expect(screen.getByText('未取得已配对交互')).not.toBeNull();
-    expect(screen.queryByText('HTTP 404')).toBeNull();
+    expect(screen.getByText('HTTP 404')).not.toBeVisible();
 
     rerender(<TraceResultPage result={result} activeTab="evidence" />);
     expect(screen.getByRole('heading', { name: '证据索引' })).not.toBeNull();
@@ -410,7 +421,9 @@ describe('TraceResultPage', () => {
       selector: '[data-testid="trace-network-expert-row"] .trace-table-url',
     })).not.toBeNull();
     expect(screen.getByText('导航 nav-1')).not.toBeNull();
-    expect(screen.getByText('dispatch 限制')).not.toBeNull();
+    // These duplicate values are rendered in visible and collapsed panels; check the hidden ancestor state.
+    // eslint-disable-next-line testing-library/no-node-access
+    expect(screen.getAllByText('dispatch 限制').some(item => !item.closest('[hidden]'))).toBe(true);
 
     rerender(<TraceResultPage result={detailed} activeTab="main-thread" />);
     await userEvent.click(screen.getByRole('button', { name: '展开全部主线程事实' }));
@@ -418,10 +431,12 @@ describe('TraceResultPage', () => {
       selector: '[data-testid="trace-profile-expert-row"] strong',
     })).not.toBeNull();
     expect(screen.getByText('自耗时 / 位置')).not.toBeNull();
-    expect(screen.getByText(/profile 限制/)).not.toBeNull();
+    // These duplicate values are rendered in visible and collapsed panels; check the hidden ancestor state.
+    // eslint-disable-next-line testing-library/no-node-access
+    expect(screen.getAllByText(/profile 限制/).some(item => !item.closest('[hidden]'))).toBe(true);
 
     rerender(<TraceResultPage result={detailed} activeTab="rendering" />);
-    expect(screen.queryByText(/LCP 候选/)).toBeNull();
+    expect(screen.getByText(/LCP 候选/)).not.toBeVisible();
     expect(screen.getByText(/60 Hz 参考预算/)).not.toBeNull();
     expect(screen.getByText('弱线索', { selector: 'td' })).not.toBeNull();
 

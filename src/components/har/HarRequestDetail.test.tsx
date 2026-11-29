@@ -5,6 +5,12 @@ import userEvent from '@testing-library/user-event';
 import { parseHar, type HarRequestEntry } from '../../harParser';
 import HarRequestDetail from './HarRequestDetail';
 import { loadHarResponseBody } from './harResponseBodyGateway';
+import { NavigationProvider, useNavigation } from '../../contexts/NavigationContext';
+import { downloadTextFile } from '../../utils/downloadTextFile';
+import { message } from 'antd';
+
+jest.mock('../../utils/downloadTextFile', () => ({ downloadTextFile: jest.fn() }));
+const mockBodyActions = new Map<string, (() => void) | undefined>();
 
 jest.mock('./harResponseBodyGateway', () => ({
   loadHarResponseBody: jest.fn(),
@@ -34,7 +40,12 @@ jest.mock('antd', () => {
     Tabs,
     Tag: ({ children }: { children?: React.ReactNode }) => <span>{children}</span>,
     Tooltip: ({ children }: { children: React.ReactNode }) => <>{children}</>,
-    Button: ({ children, onClick }: { children?: React.ReactNode; onClick?: () => void }) => <button onClick={onClick}>{children}</button>,
+    Button: ({ children, onClick }: { children?: React.ReactNode; onClick?: () => void }) => {
+      mockBodyActions.set(String(children), onClick);
+      return <button onClick={onClick}>{children}</button>;
+    },
+    Modal: ({ children, footer }: { children: React.ReactNode; footer: React.ReactNode }) =>
+      <div role="dialog">{children}{footer}</div>,
     message: { success: jest.fn(), error: jest.fn() },
   };
 });
@@ -111,6 +122,39 @@ beforeAll(() => {
 });
 
 describe('HarRequestDetail', () => {
+  it('rejects retained original-body actions immediately after reset and after unmount', async () => {
+    jest.mocked(downloadTextFile).mockClear();
+    const writeText = jest.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    let navigation: ReturnType<typeof useNavigation>;
+    const source = entry({ responseBody: 'synthetic original body' });
+    function Harness() {
+      navigation = useNavigation();
+      return <HarRequestDetail entry={source} />;
+    }
+    const view = render(<NavigationProvider><Harness /></NavigationProvider>);
+    await userEvent.click(screen.getByRole('tab', { name: 'Response' }));
+    const copy = mockBodyActions.get('复制响应正文');
+    const download = mockBodyActions.get('下载响应正文');
+    expect(copy).toBeDefined();
+    expect(download).toBeDefined();
+    act(() => { navigation.resetNavigation(); copy?.(); download?.(); });
+    expect(writeText).not.toHaveBeenCalled();
+    expect(downloadTextFile).not.toHaveBeenCalled();
+    expect(message.error).toHaveBeenCalledWith(expect.stringMatching(/会话已失效/));
+    view.unmount();
+    act(() => { copy?.(); download?.(); });
+    expect(writeText).not.toHaveBeenCalled();
+    expect(downloadTextFile).not.toHaveBeenCalled();
+  });
+  it('keeps all nine detail tabs reachable and explains a missing payload', async () => {
+    render(<HarRequestDetail entry={entry({ queryString: [], postData: undefined })} />);
+
+    expect(screen.getAllByRole('tab')).toHaveLength(9);
+    await userEvent.click(screen.getByRole('tab', { name: 'Payload' }));
+    expect(screen.getByText('该请求无 Payload')).toBeInTheDocument();
+  });
+
   it('distinguishes exported empty cookie arrays from absent arrays', async () => {
     render(<HarRequestDetail entry={entry({ requestCookies: [], responseCookies: undefined })} />);
     await userEvent.click(screen.getByRole('tab', { name: 'Cookies' }));
@@ -136,6 +180,21 @@ describe('HarRequestDetail', () => {
 
     await userEvent.click(screen.getByRole('tab', { name: 'Response' }));
     expect(screen.getByText('{"ok":true}')).toBeInTheDocument();
+  });
+
+  it('labels the HAR request export with its safe summary scope', async () => {
+    render(<HarRequestDetail entry={entry({ xTtLogid: 'log-1' })} />);
+
+    await userEvent.click(screen.getByRole('tab', { name: 'Network' }));
+    await userEvent.click(screen.getByRole('button', { name: '导出请求摘要' }));
+
+    expect(screen.getByText('TXT')).toBeInTheDocument();
+    expect(screen.getByText(
+      '当前 HAR 请求：安全摘要；不含请求体、Cookie、Authorization 或完整 Header，保留 x-tt-logid',
+    )).toBeInTheDocument();
+    expect((screen.getByRole('textbox', { name: '导出内容' }) as HTMLTextAreaElement).value)
+      .toContain('x-tt-logid: log-1');
+    expect(screen.queryByText(/当前 NetLog 分析结果/)).not.toBeInTheDocument();
   });
 
   it('does not let an old deferred body request overwrite the newly selected entry', async () => {

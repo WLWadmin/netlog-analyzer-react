@@ -1098,6 +1098,12 @@
   justify-content: space-between;
 }
 
+.trace-analysis-drawer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .trace-workbench-toolbar button,
 .trace-filmstrip button,
 .trace-timeline-controls button,
@@ -1221,6 +1227,10 @@
 .trace-timeline-main {
   min-width: 0;
   padding: 14px;
+}
+
+.trace-timeline-main > .trace-export-error {
+  margin-bottom: 12px;
 }
 
 .trace-workbench-limitations,
@@ -1612,6 +1622,8 @@
   display: grid;
   gap: 5px;
   grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  max-height: 240px;
+  overflow-y: auto;
 }
 
 .trace-timeline-a11y-events button,
@@ -1853,11 +1865,45 @@
   }
 
   .trace-insight-navigator {
-    display: none;
+    border-right: 0;
+    border-bottom: 1px solid var(--timeline-grid);
   }
 }
 
-@media (max-width: 1023px) {
+@media (min-width: 1025px) {
+  .trace-timeline-main.has-analysis-detail {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(300px, 340px);
+    column-gap: 12px;
+    align-items: start;
+  }
+
+  .trace-timeline-main.has-analysis-detail > * {
+    grid-column: 1;
+    min-width: 0;
+  }
+
+  .trace-timeline-main.has-analysis-detail > .trace-analysis-drawer {
+    grid-column: 2;
+    grid-row: 1 / span 20;
+    position: sticky;
+    top: 12px;
+    max-height: calc(100vh - 110px);
+    overflow: auto;
+    border-top: 1px solid var(--timeline-grid);
+  }
+
+  .trace-analysis-drawer dl {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .trace-analysis-drawer > div:first-child {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}
+
+@media (max-width: 1024px) {
   .trace-workbench-toolbar {
     align-items: stretch;
     flex-direction: column;
@@ -1867,7 +1913,6 @@
     justify-content: flex-start;
   }
 
-  .trace-insight-navigator,
   .trace-timeline-viewport {
     display: none;
   }
@@ -1878,6 +1923,16 @@
 
   .trace-analysis-drawer dl {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .trace-analysis-drawer.is-open {
+    position: fixed;
+    inset: 0;
+    z-index: 400;
+    overflow: auto;
+    padding: 16px;
+    background: var(--timeline-canvas);
+    border: 1px solid var(--timeline-grid);
   }
 
   .trace-expert-analysis > header {

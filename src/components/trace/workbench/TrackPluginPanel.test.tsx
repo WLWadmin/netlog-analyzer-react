@@ -76,6 +76,7 @@ describe('TrackPluginPanel', () => {
     await waitFor(() => expect(onOverlaysChange).toHaveBeenLastCalledWith([
       expect.objectContaining({
         pluginId: 'layout-watch',
+        range: { startUs: 0, endUs: 1_000 },
         visible: true,
         events: [expect.objectContaining({
           sourceEventId: 'trace:timeline:1',
@@ -196,6 +197,7 @@ describe('TrackPluginPanel', () => {
     ));
     await waitFor(() => expect(onOverlaysChange).toHaveBeenLastCalledWith([
       expect.objectContaining({
+        range: { startUs: 2_000, endUs: 3_000 },
         events: [expect.objectContaining({ name: 'NewRangeLayout' })],
       }),
     ]));

@@ -1,9 +1,12 @@
 import { TextDecoder, TextEncoder } from 'util';
+import { wp09Fixtures } from '../testFixtures/wp09Fixtures';
 import { ReadableStream as NodeReadableStream } from 'stream/web';
 import { buildNetlogCompactEventIndex, readNetlogEventDetail, readNetlogTopLevelValue, type NetlogIndexableFile } from './netlogDatasetIndexer';
-import { numericColumnAt, numericColumnValues } from './chunkedNumericColumn';
+import { ChunkedNumericColumn, numericColumnAt, numericColumnValues } from './chunkedNumericColumn';
 import { parseLog } from '../parsers/netlog/parser';
 import { createNetlogStreamingAnalyzer } from '../parsers/netlog/streamingAnalyzer';
+import { queryNetlogEvents } from './netlogDatasetQuery';
+import { buildNetlogSourceChainView } from './netlogSourceChainView';
 import {
   buildNetlogParitySignature,
   compareNetlogParitySignatures,
@@ -51,6 +54,64 @@ class ChunkedTextFile implements NetlogIndexableFile {
 }
 
 describe('netlogDatasetIndexer', () => {
+  it('passes capture OS metadata to the single-scan analyzer across chunks', async () => {
+    const file = new ChunkedTextFile(JSON.stringify({ clientInfo: { os_type: 'Windows NT: 10.0' },
+      constants: {}, events: [] }), [1, 2, 3, 4]);
+    const analyzer = createNetlogStreamingAnalyzer();
+    await buildNetlogCompactEventIndex(file, {
+      onTopLevelField: (key, value) => analyzer.applyMetadata({ [key]: value }),
+      onEvent: (event, trace) => analyzer.accept(event, trace.eventId, trace.eventRoot),
+    });
+    expect(analyzer.finish().result.capturedOS).toBe('windows');
+  });
+
+  it('budget accounts WP09 allocated column capacity and exact posting buffers before allocation', async () => {
+    const text = wp09Fixtures['normal.json'];
+    const allocations: number[] = [];
+    const { index } = await buildNetlogCompactEventIndex(new ChunkedTextFile(text, [4096]), {
+      beforeAllocate: bytes => allocations.push(bytes),
+    });
+    const columns = [index.time, index.typeId, index.sourceTypeId, index.sourceId,
+      index.phase, index.flags, index.byteStart, index.byteEnd];
+    const columnBytes = columns.reduce((bytes, column) => {
+      if (!(column instanceof ChunkedNumericColumn)) throw new Error('Expected production chunk columns');
+      return bytes + column.getChunks().reduce((n, chunk) => n + chunk.byteLength, 0);
+    }, 0);
+    const postings = [index.typePostings?.keys, index.typePostings?.starts, index.typePostings?.items,
+      index.errorEventIds, index.sourceAdjacency?.keys, index.sourceAdjacency?.starts, index.sourceAdjacency?.items];
+    expect(columnBytes).toBe(38 * 65536);
+    expect(columnBytes + postings.reduce((n, buffer) => n + (buffer?.byteLength ?? 0), 0)).toBe(2490404);
+    expect(allocations.slice(0, 8).reduce((n, bytes) => n + bytes, 0)).toBe(columnBytes);
+    const denied = new ChunkedTextFile(text, [4096]);
+    await expect(buildNetlogCompactEventIndex(denied, {
+      beforeAllocate: () => { throw new Error('resource-stop: index budget'); },
+    })).rejects.toThrow('resource-stop');
+    await expect(readNetlogEventDetail(new ChunkedTextFile(text, [4096]), index, 1)).resolves.toMatchObject({
+      source: { id: 7 },
+    });
+  });
+  it('retains quarantined raw bytes across multibyte chunks without feeding reducers or fake source zero', async () => {
+    const valid = { time: '10', type: 1, source: { id: 10, type: 20 }, phase: 0, params: { note: '中文前缀' } };
+    const bad = { ...valid, time: '12junk', params: { note: '坏事件中文', net_error: -105 } };
+    const file = new ChunkedTextFile(JSON.stringify({ constants: { logSourceType: { URL_REQUEST: 20 } },
+      events: [valid, bad, { ...valid, time: '20' }] }), [1, 2, 3, 4, 1]);
+    const output = await buildNetlogCompactEventIndex(file);
+    expect(output.index.count).toBe(3);
+    expect(output.index.qualityReport?.assessment).toMatchObject({ availability: 'partial',
+      facts: { reliableRecords: 2, quarantinedRecords: 1, originalRecords: { state: 'exact', value: 3 } } });
+    expect(numericColumnAt(output.index.flags, 1)).toBe(2);
+    await expect(readNetlogEventDetail(file, output.index, 1)).resolves.toEqual(bad);
+    const rows = queryNetlogEvents(output.index, { analysisId: 'quarantine' }).rows;
+    expect(rows.map(row => row.eventId)).toEqual([0, 1, 2]);
+    expect(rows[1]).toMatchObject({ quarantined: true, hasError: false, typeName: '未知（隔离事件）' });
+    expect(Number.isNaN(rows[1].time)).toBe(true);
+    expect(Number.isNaN(rows[1].sourceId)).toBe(true);
+    expect(queryNetlogEvents(output.index, { analysisId: 'quarantine', errorOnly: true }).total).toBe(0);
+    expect(output.timelineState.selection).toMatchObject({ eventCount: 2, errorCount: 0, sourceCount: 1 });
+    expect(output.dataLoaded.topEventTypes.reduce((sum, item) => sum + item.count, 0)).toBe(2);
+    expect(output.dnsState.evidenceGaps.join(' ')).toContain('隔离');
+    expect(buildNetlogSourceChainView(output.index).roots).toEqual([10]);
+  });
   it.each([0, 1, 2, undefined])('preserves phase %s across ordinary, lightweight and socket early paths', async phase => {
     const raw = {
       constants: {
@@ -550,7 +611,8 @@ describe('netlogDatasetIndexer', () => {
 
     const { timelineState, modulesState, prerenderState } = await buildNetlogCompactEventIndex(file);
 
-    expect(timelineState.timeRange).toEqual({ start: 1, end: 3, duration: 2 });
+    expect(timelineState.timeRange).toEqual({ start: 1, end: 3, duration: 2, available: true });
+    expect(timelineState.timeCoverage).toEqual({ timedEventCount: 3, untimedEventCount: 0 });
     expect(timelineState.notableEvents).toEqual([
       expect.objectContaining({ eventId: 2, typeName: 'PREFETCH_REQUEST_FAILED' }),
     ]);

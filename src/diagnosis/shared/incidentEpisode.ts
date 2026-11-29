@@ -58,30 +58,13 @@ function affectedCountScore(count: number): number {
   return count > 0 ? 4 : 0;
 }
 
-function evidenceTime(evidence: DiagnosticEvidence[]): Array<{ startMs: number; endMs: number }> {
-  return evidence.flatMap(item => {
-    const detail = [item.detail, item.value].filter(Boolean).join(' ');
-    const start = detail.match(/startMs[:=](\d+(?:\.\d+)?)/i);
-    const end = detail.match(/endMs[:=](\d+(?:\.\d+)?)/i);
-    if (!start) return [];
-    const startMs = Number(start[1]);
-    const endMs = end ? Number(end[1]) : startMs;
-    return Number.isFinite(startMs) ? [{ startMs, endMs: Number.isFinite(endMs) ? endMs : startMs }] : [];
-  });
-}
-
 function cardTimeRange(card: DiagnosticCard): { startMs?: number; endMs?: number; comparable: boolean; clock?: 'epoch' | 'relative' | 'unknown' } {
-  if (card.timeRange && Number.isFinite(card.timeRange.startMs) && Number.isFinite(card.timeRange.endMs)) {
+  if (card.timeRange && Number.isFinite(card.timeRange.startMs) && Number.isFinite(card.timeRange.endMs)
+    && (card.timeRange.clock === 'epoch' || card.timeRange.clock === 'relative')
+    && card.timeRange.endMs >= card.timeRange.startMs) {
     return { startMs: card.timeRange.startMs, endMs: card.timeRange.endMs, comparable: true, clock: card.timeRange.clock };
   }
-  const evidenceRanges = evidenceTime(card.evidence);
-  if (!evidenceRanges.length) return { comparable: false };
-  return {
-    startMs: Math.min(...evidenceRanges.map(item => item.startMs)),
-    endMs: Math.max(...evidenceRanges.map(item => item.endMs)),
-    comparable: true,
-    clock: 'unknown',
-  };
+  return { comparable: false };
 }
 
 function categoryWindow(category: DiagnosticCategory): number {
@@ -98,20 +81,34 @@ function cardDomains(card: DiagnosticCard): string[] {
 }
 
 function commonInfrastructure(a: DiagnosticCard, b: DiagnosticCard): boolean {
-  const aDomains = new Set(cardDomains(a));
-  const bDomains = cardDomains(b);
-  if (bDomains.some(domain => aDomains.has(domain))) return true;
-  if (a.category === 'proxy' || b.category === 'proxy') return true;
-  return false;
+  // Numeric IDs from different sources are unrelated. Domain text and a shared
+  // category cannot establish an object relationship, especially for Combined.
+  const keys = (card: DiagnosticCard) => {
+    const result: string[] = [];
+    if (card.source === 'har' || card.source === 'netlog') {
+      result.push(...getAffectedRequestIds(card).map(id => `${card.source}:request:${id}`));
+      result.push(...(card.relatedSourceIds || []).map(id => `${card.source}:source:${id}`));
+    }
+    for (const evidence of card.evidence) {
+      const source = evidence.originalSource || evidence.source;
+      if (source === 'derived') continue;
+      result.push(...(evidence.requestIds || []).map(id => `${source}:request:${id}`));
+      result.push(...(evidence.sourceIds || []).map(id => `${source}:source:${id}`));
+      result.push(...(evidence.eventIds || []).map(id => `${source}:event:${id}`));
+    }
+    return result;
+  };
+  const aKeys = new Set(keys(a));
+  return keys(b).some(key => aKeys.has(key));
 }
 
 function canMerge(a: IncidentEpisode, card: DiagnosticCard): boolean {
   if (a.category !== card.category) return false;
-  if (!commonInfrastructure(a.cards[0], card)) return false;
+  if (!a.cards.some(member => commonInfrastructure(member, card))) return false;
   const range = cardTimeRange(card);
   if (a.clock && range.clock && a.clock !== range.clock) return false;
   if (!a.timeComparable || !range.comparable || a.endMs === undefined || range.startMs === undefined) {
-    return a.category === card.category && commonInfrastructure(a.cards[0], card);
+    return false;
   }
   return range.startMs - a.endMs <= Math.max(categoryWindow(a.category), categoryWindow(card.category));
 }
@@ -132,18 +129,24 @@ function confidenceMax(cards: DiagnosticCard[]): DiagnosticCard['confidence'] {
   return 'low';
 }
 
-function detectRecovery(cards: DiagnosticCard[], endMs?: number): { state: IncidentRecoveryState; recoveredAtMs?: number } {
-  const allEvidence = cards.flatMap(card => card.evidence);
-  const successEvidence = allEvidence.filter(item => /恢复|success|2xx|状态[:：=]?200|status[:：=]?200/i.test([item.label, item.value, item.detail || ''].join(' ')));
-  const failureEvidence = allEvidence.filter(item => !successEvidence.includes(item));
-  const failureRanges = evidenceTime(failureEvidence);
-  const lastFailureEndMs = failureRanges.length ? Math.max(...failureRanges.map(item => item.endMs)) : endMs;
-  const ranges = evidenceTime(successEvidence);
-  if (ranges.length > 0) {
-    const recoveredAtMs = Math.min(...ranges.map(item => item.startMs));
-    if (lastFailureEndMs === undefined || recoveredAtMs >= lastFailureEndMs) return { state: 'recovered', recoveredAtMs };
+function detectRecovery(cards: DiagnosticCard[]): { state: IncidentRecoveryState; recoveredAtMs?: number } {
+  const observations = cards.flatMap(card => card.evidence.flatMap(e => {
+    const observation = e.terminalObservation;
+    return observation && e.fieldPath && observation.objectKey && Number.isFinite(observation.timeMs)
+      && (observation.clock === 'epoch' || observation.clock === 'relative')
+      && ((e.requestIds?.length || 0) > 0 || (e.sourceIds?.length || 0) > 0)
+      ? [{ ...observation, source: e.originalSource || e.source }] : [];
+  }));
+  const failures = observations.filter(item => item.state === 'failed');
+  if (!failures.length) return { state: 'unknown' };
+  const successes = failures.map(failure => observations
+    .filter(item => item.state === 'succeeded' && item.source === failure.source
+      && item.objectKey === failure.objectKey && item.clock === failure.clock
+      && item.timeMs > failure.timeMs)
+    .sort((a, b) => a.timeMs - b.timeMs)[0]);
+  if (successes.every(Boolean)) {
+    return { state: 'recovered', recoveredAtMs: Math.max(...successes.map(item => item.timeMs)) };
   }
-  if (cards.some(card => card.severity === 'critical' || card.confidence === 'high')) return { state: 'ongoing' };
   return { state: 'unknown' };
 }
 
@@ -168,7 +171,7 @@ function episodeFromCards(index: number, cards: DiagnosticCard[], options: Build
   const confidence = confidenceMax(cards);
   const recovery = options.dataIncomplete
     ? { state: 'unknown' as const, recoveredAtMs: undefined }
-    : detectRecovery(cards, endMs);
+    : detectRecovery(cards);
   const evidence = cards.flatMap(card => card.evidence).slice(0, 8);
   const requestImportances = affectedRequestIds
     .map(id => options.requestImportancesByRequestId?.get(id))

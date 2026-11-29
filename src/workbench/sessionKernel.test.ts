@@ -484,6 +484,63 @@ describe('WorkbenchSessionKernel', () => {
     expect(subject.getResourceStats().state).toBe('released');
   });
 
+  it('keeps stable sources when a candidate loses its revision before commit', async () => {
+    enableStage5();
+    const subject = await kernel();
+    const created = await createSession(subject);
+    const sourceRequest = {
+      type: 'add-source' as const, schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      requestId: 'revision-race', sourceToken: 'revision-race-token',
+      sessionId: created.sessionId, sessionRevision: created.sessionRevision,
+      expectedKind: 'har' as const,
+    };
+    let approve: (value: boolean) => void = () => undefined;
+    let ready: () => void = () => undefined;
+    const candidateReady = new Promise<void>(resolve => { ready = resolve; });
+    const pending = subject.dispatchSourceFile(sourceRequest, new File([
+      '{"log":{"creator":{"name":"synthetic"},"entries":[]}}',
+    ], 'synthetic.har'), () => {
+      ready();
+      return new Promise<boolean>(resolve => { approve = resolve; });
+    });
+    await candidateReady;
+    const changed = await subject.dispatch({
+      type: 'remove-comparison-baseline', schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      requestId: 'other-committed-operation', sessionId: created.sessionId,
+      sessionRevision: created.sessionRevision,
+    });
+    expect(changed).toMatchObject({ sessionRevision: 2 });
+    approve(true);
+    await expect(pending).resolves.toMatchObject({ type: 'structured-error' });
+    expect(await subject.dispatch({
+      type: 'query-sources', schemaVersion: WORKBENCH_SCHEMA_VERSION, requestId: 'stable-sources',
+      sessionId: created.sessionId, sessionRevision: 2,
+    })).toMatchObject({ type: 'sources-result', sources: [expect.objectContaining({ kind: 'trace' })] });
+    expect(subject.getResourceStats().evidenceCount).toBe(3);
+  });
+
+  it('rejects a revoked candidate without consuming successful source IDs or clearing A', async () => {
+    enableStage5();
+    const subject = await kernel();
+    const created = await createSession(subject);
+    const request = {
+      type: 'add-source' as const, schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      requestId: 'cancelled-B', sourceToken: 'cancelled-B-token',
+      sessionId: created.sessionId, sessionRevision: created.sessionRevision, expectedKind: 'har' as const,
+    };
+    const file = new File(['{"log":{"creator":{"name":"synthetic"},"entries":[]}}'], 'synthetic.har');
+    const pending = subject.dispatchSourceFile(request, file, async () => {
+      subject.cancelSourceOperation({ ...request, sourceToken: 'wrong-token' });
+      subject.cancelSourceOperation(request);
+      return true;
+    });
+    await expect(pending).resolves.toMatchObject({ type: 'structured-error' });
+    const retry = await subject.dispatchSourceFile({ ...request, requestId: 'retry-B', sourceToken: 'retry-B-token' }, file);
+    expect(retry).toMatchObject({ type: 'source-change-result', sessionRevision: 2, sourceRevision: 1,
+      sources: expect.arrayContaining([expect.objectContaining({ sourceId: 'har:1' })]) });
+    expect(subject.getResourceStats().evidenceCount).toBe(3);
+  });
+
   it('compares a local baseline with white-list summaries and removes it atomically', async () => {
     enableStage5();
     const subject = await kernel();

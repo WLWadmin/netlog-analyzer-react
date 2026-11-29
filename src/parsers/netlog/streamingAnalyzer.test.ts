@@ -67,7 +67,9 @@ describe('createNetlogStreamingAnalyzer', () => {
     const analyzer = createNetlogStreamingAnalyzer();
     analyzer.accept(event({ time: '0', type: 111, phase: 1, source: { id: 10, type: 1 }, params: { url: 'https://api.example.com/data', method: 'GET' } }));
     analyzer.accept(event({ time: '100', type: 1, source: { id: 10, type: 1 }, params: { net_error: -105 } }));
-    analyzer.accept(event({ time: '4200', type: 2, phase: 2, source: { id: 10, type: 1 }, params: {} }));
+    // Intermediate errors alone do not establish failure. The lifetime END
+    // must explicitly carry the final Chromium NetError.
+    analyzer.accept(event({ time: '4200', type: 2, phase: 2, source: { id: 10, type: 1 }, params: { net_error: -105 } }));
     const { result, eventsPreview, meta } = analyzer.finish();
 
     expect(meta.parsedEvents).toBe(3);

@@ -138,6 +138,8 @@ const FlameChartCanvas: React.FC<FlameChartCanvasProps> = ({
           } else if (event.key === 'Enter') {
             activate(selectedIndex < 0 ? 0 : selectedIndex);
           } else if (event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation();
             onEscape?.();
           }
         }}

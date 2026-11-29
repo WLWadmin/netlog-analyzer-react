@@ -9,6 +9,8 @@ import { getFriendlyName, DURATION_RANGES } from './logConstants';
 
 export interface LogEntry {
   id: string;
+  /** One-based physical input line, independent of timestamp sorting and parser ID. */
+  lineNumber?: number;
   worker: string;
   level: 'Info' | 'Error' | 'Warn' | 'Debug';
   timestamp: string;
@@ -324,6 +326,7 @@ class GoServiceLogParser implements LogParserStrategy {
     for (const line of lines) {
       const entry = this.parseLine(line.rawLine);
       if (entry) {
+        entry.lineNumber = line.lineNumber;
         entries.push(entry);
       } else {
         skippedLineEntries.push(line);

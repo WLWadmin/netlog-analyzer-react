@@ -1,0 +1,7 @@
+// Synthetic HAR and NetLog pairs for Worker resource and local comparison tests.
+export const wp09Fixtures = {
+  "normal.har": "{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"fixture\",\"version\":\"1\"},\"entries\":[],\"comment\":\"原 HAR\"}}",
+  "normal.json": "{\"constants\":{\"logEventTypes\":{\"REQUEST_ALIVE\":1,\"URL_REQUEST_START_JOB\":2},\"logSourceType\":{\"URL_REQUEST\":1}},\"systemInfo\":{\"marker\":\"normal-netlog\"},\"events\":[{\"time\":\"1\",\"type\":1,\"source\":{\"id\":7,\"type\":1},\"phase\":1},{\"time\":\"2\",\"type\":2,\"source\":{\"id\":7,\"type\":1},\"phase\":0,\"params\":{\"url\":\"https://example.test/shared\",\"method\":\"GET\"}},{\"time\":\"3\",\"type\":1,\"source\":{\"id\":7,\"type\":1},\"phase\":2}]}",
+  "abnormal.har": "{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"fixture\",\"version\":\"1\"},\"entries\":[],\"comment\":\"abnormal-har\"}}",
+  "abnormal.json": "{\"constants\":{\"logEventTypes\":{\"REQUEST_ALIVE\":1,\"URL_REQUEST_START_JOB\":2},\"logSourceType\":{\"URL_REQUEST\":1}},\"systemInfo\":{\"marker\":\"abnormal-netlog\"},\"events\":[{\"time\":\"1\",\"type\":1,\"source\":{\"id\":7,\"type\":1},\"phase\":1},{\"time\":\"2\",\"type\":2,\"source\":{\"id\":7,\"type\":1},\"phase\":0,\"params\":{\"url\":\"https://example.test/shared\",\"method\":\"GET\"}},{\"time\":\"3\",\"type\":1,\"source\":{\"id\":7,\"type\":1},\"phase\":2}]}",
+} as const;

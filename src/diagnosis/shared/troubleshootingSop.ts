@@ -47,6 +47,7 @@ export interface TroubleshootingPlan {
 }
 
 export interface TroubleshootingSession {
+  control?: 'paused' | 'stopped';
   state: TroubleshootingState;
   currentStepIndex: number;
   pendingStepIndex?: number;
@@ -54,7 +55,7 @@ export interface TroubleshootingSession {
     stepId: string;
     stepIndex: number;
     category: DiagnosticCategory;
-    outcome: TroubleshootingOutcome;
+    outcome: TroubleshootingOutcome | 'skipped';
     rollbackConfirmed?: boolean;
   }>;
   supportedDirections: DiagnosticCategory[];
@@ -314,7 +315,7 @@ export function recordTroubleshootingOutcome(
   outcome: TroubleshootingOutcome
 ): TroubleshootingSession {
   const step = currentTroubleshootingStep(plan, session);
-  if (!step || session.state !== 'ACTION_PENDING') return session;
+  if (!step || session.state !== 'ACTION_PENDING' || session.control) return session;
 
   const history = [...session.history, { stepId: step.id, stepIndex: session.currentStepIndex, category: step.category, outcome }];
   if (outcome === 'improved') {
@@ -350,6 +351,8 @@ export function recordTroubleshootingOutcome(
 }
 
 export function continueTroubleshootingSession(session: TroubleshootingSession): TroubleshootingSession {
+  // A pending manual rollback remains confirmable even after pausing/stopping.
+  if (session.control && session.state !== 'ROLLBACK_REQUIRED') return session;
   if (session.state !== 'ROLLBACK_REQUIRED' && session.state !== 'NEXT_ACTION') return session;
   const history = session.state === 'ROLLBACK_REQUIRED'
     ? session.history.map((record, index) => index === session.history.length - 1 ? { ...record, rollbackConfirmed: true } : record)
@@ -378,7 +381,26 @@ export function correctLastTroubleshootingOutcome(session: TroubleshootingSessio
     pendingStepIndex: undefined,
     history,
     supportedDirections: uniq(history.filter(item => item.outcome === 'improved').map(item => item.category)),
-    unsupportedDirections: uniq(history.filter(item => item.outcome !== 'improved').map(item => item.category)),
+    unsupportedDirections: uniq(history.filter(item => item.outcome === 'unchanged' || item.outcome === 'worse').map(item => item.category)),
+  };
+}
+
+export function controlTroubleshootingSession(
+  session: TroubleshootingSession, control: 'paused' | 'stopped' | 'resume'
+): TroubleshootingSession {
+  if (control === 'resume') return session.control === 'stopped' ? session : { ...session, control: undefined };
+  return { ...session, control };
+}
+
+/** Skipped means not executed, with no evidence for or against a direction. */
+export function skipTroubleshootingStep(plan: TroubleshootingPlan, session: TroubleshootingSession): TroubleshootingSession {
+  const step = currentTroubleshootingStep(plan, session);
+  if (!step || session.control || session.state !== 'ACTION_PENDING') return session;
+  const next = session.currentStepIndex + 1;
+  return {
+    ...session, state: next < plan.steps.length ? 'ACTION_PENDING' : 'HANDOFF_READY',
+    currentStepIndex: next < plan.steps.length ? next : session.currentStepIndex,
+    history: [...session.history, { stepId: step.id, stepIndex: session.currentStepIndex, category: step.category, outcome: 'skipped' }],
   };
 }
 

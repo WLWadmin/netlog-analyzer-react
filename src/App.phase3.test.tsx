@@ -1,16 +1,24 @@
 import React from 'react';
 import '@testing-library/jest-dom';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import App from './App';
 import { parseUploadedInput } from './upload/parseUploadedInput';
-import { importNetlogDatasetInWorker, isWorkerSupported, largeNetlogTimeout, releaseNetlogDatasetInWorker, releaseRawDataInWorker } from './workers/workerClient';
+import { importNetlogDatasetInWorker, isWorkerSupported, largeNetlogTimeout, releaseNetlogDatasetInWorker, releaseRawDataInWorker, releaseWorkerReportBudget } from './workers/workerClient';
 import { exportReport } from './parsers/netlog/diagnosis';
 import { message } from 'antd';
 import { cancelActiveTraceWorkerTask } from './workers/traceWorkerRegistry';
 import { downloadTextFile } from './utils/downloadTextFile';
+import { buildAnalysisProgress } from './upload/analysisProgress';
+
+let mockRealCompactUpload = false;
+let mockRealIntake = false;
+let mockSecondaryFileLoaded: React.ComponentProps<typeof import('./components/netlog/UploadZone').default>['onFileLoaded'];
 
 jest.mock('./utils/downloadTextFile', () => ({ downloadTextFile: jest.fn() }));
+// This suite owns legacy App intake/export contracts. WP09's actual relation
+// controls and routing are covered with real AntD in App.sourceUpdate.
+jest.mock('./components/shared/FileRelationshipsWorkbench', () => ({ __esModule: true, default: () => null }));
 
 jest.mock('antd', () => {
   const Layout = ({ children }: { children: React.ReactNode }) => <div>{children}</div>;
@@ -18,6 +26,7 @@ jest.mock('antd', () => {
   Layout.Content = ({ children }: { children: React.ReactNode }) => <main>{children}</main>;
   return {
     Layout,
+    Upload: jest.requireActual('antd/lib/upload').default,
     Button: ({ children, onClick }: { children?: React.ReactNode; onClick?: () => void }) => <button onClick={onClick}>{children}</button>,
     Dropdown: ({ children, menu }: { children: React.ReactNode; menu?: { items?: Array<{ key: string; label: string; onClick?: () => void }> } }) => (
       <>
@@ -28,6 +37,7 @@ jest.mock('antd', () => {
       </>
     ),
     FloatButton: () => null,
+    Alert: () => null,
     Modal: ({ children, open, footer }: { children: React.ReactNode; open: boolean; footer: React.ReactNode }) =>
       open ? <div role="dialog">{children}{footer}</div> : null,
     Checkbox: ({ children, checked, onChange }: { children: React.ReactNode; checked: boolean; onChange: React.ChangeEventHandler<HTMLInputElement> }) =>
@@ -75,7 +85,7 @@ jest.mock('./upload/createFileFormatIntake', () => {
         payload: file,
       };
     },
-    createExecutableFileFormatRegistry: () => new FileFormatRegistry(
+    createExecutableFileFormatRegistry: (options: { traceOwnerId?: string }) => new FileFormatRegistry(
       parserIds.map((parserId: string) => ({
         parserId,
         sourceKind: 'netlog',
@@ -87,7 +97,7 @@ jest.mock('./upload/createFileFormatIntake', () => {
           evidenceCodes: [],
         }),
         validate: async () => ({ ok: true, evidenceCodes: [] }),
-        parse: async (input: { payload: unknown }) => {
+        parse: async (input: { payload: unknown }, context: import('./upload/fileFormatTypes').ParseContext) => {
           const { parseUploadedInput } = require('./upload/parseUploadedInput');
           return parseUploadedInput({
             data: input.payload,
@@ -98,6 +108,12 @@ jest.mock('./upload/createFileFormatIntake', () => {
                 : parserId === 'chromium-performance-trace@1'
                   ? 'trace'
                   : 'netlog',
+            ...(mockRealIntake ? {
+              taskId: context.taskId,
+              traceOwnerId: options.traceOwnerId,
+              isCancelled: context.isCancelled,
+              onStructuredProgress: context.onProgress,
+            } : {}),
           });
         },
       })),
@@ -105,12 +121,11 @@ jest.mock('./upload/createFileFormatIntake', () => {
   };
 });
 
-jest.mock('./upload/useAnalysisIntake', () => ({
-  useAnalysisIntake: ({
-    onResult,
-  }: {
+jest.mock('./upload/useAnalysisIntake', () => {
+  const useFakeIntake = (options: {
     onResult: (result: unknown, parserId: string) => Promise<void>;
   }) => {
+    const { onResult } = options;
     const React = require('react');
     const [state, setState] = React.useState({ status: 'idle' });
     const taskRef = React.useRef(0);
@@ -164,38 +179,59 @@ jest.mock('./upload/useAnalysisIntake', () => ({
         message,
       }),
     };
-  },
-}));
+  };
+  return {
+    useAnalysisIntake(options: Parameters<typeof useFakeIntake>[0]) {
+      // Tests select one hook implementation before mounting App.
+      const useIntake = mockRealIntake
+        ? jest.requireActual('./upload/useAnalysisIntake').useAnalysisIntake
+        : useFakeIntake;
+      return useIntake(options);
+    },
+  };
+});
 
 jest.mock('./parsers/netlog/diagnosis', () => ({
   exportReport: jest.fn(() => '# mock report'),
 }));
 
 jest.mock('./workers/workerClient', () => ({
+  assertWorkerResultCurrent: jest.fn(),
   importNetlogDatasetInWorker: jest.fn(),
   isWorkerSupported: jest.fn(() => false),
   largeNetlogTimeout: jest.fn(() => 180_000),
   releaseNetlogDatasetInWorker: jest.fn(),
   releaseRawDataInWorker: jest.fn(),
+  getWorkerReleaseAck: jest.fn(() => ({ status: 'released' })),
+  releaseWorkerReportBudget: jest.fn<void, [object]>(),
 }));
 
 jest.mock('./workers/traceWorkerRegistry', () => ({
   cancelActiveTraceWorkerTask: jest.fn(),
+  cancelTraceWorkerIntake: jest.fn(),
 }));
 
 jest.mock('./components/netlog/UploadZone', () => ({
   __esModule: true,
-  default: ({ onFileLoaded, compact }: { onFileLoaded: (data: unknown, isTextLog?: boolean, repairInfo?: unknown, fileTypeHint?: 'netlog' | 'har' | 'log' | 'trace') => void; compact?: boolean }) => (
-    <div>
-      <button onClick={() => onFileLoaded({ events: [] }, false, undefined, 'netlog')}>{compact ? '追加 NetLog' : '上传 NetLog'}</button>
-      <button onClick={() => onFileLoaded(new File(['{"events":[]}'], 'large-netlog.json', { type: 'application/json' }), false, undefined, 'netlog')}>上传大 NetLog 文件</button>
-      <button onClick={() => onFileLoaded({ log: { entries: [] } }, false, undefined, 'har')}>{compact ? '追加 HAR' : '上传 HAR'}</button>
-      <button onClick={() => onFileLoaded(new File(['{} '], 'replacement.har'), false, undefined, 'har')}>追加 HAR 文件</button>
-      <button onClick={() => onFileLoaded('[worker] Success GET:https://example.com +10ms', true, undefined, 'log')}>上传 Log</button>
-      <button onClick={() => onFileLoaded(new File(['{}'], 'sample.trace'), false, undefined, 'trace')}>{compact ? '追加 Trace' : '上传 Trace'}</button>
-      {compact && <button onClick={() => onFileLoaded(new File(['{"events":[]}'], 'misleading.json'))}>追加未绑定 JSON</button>}
-    </div>
-  ),
+  default: (props: React.ComponentProps<typeof import('./components/netlog/UploadZone').default>) => {
+    if (mockRealCompactUpload && props.compact) {
+      mockSecondaryFileLoaded = props.onFileLoaded;
+      const Upload = jest.requireActual('./components/netlog/UploadZone').default;
+      return <Upload {...props} />;
+    }
+    const { onFileLoaded = () => undefined, compact } = props;
+    return (
+      <div>
+        <button onClick={() => onFileLoaded({ events: [] }, false, undefined, 'netlog')}>{compact ? '追加 NetLog' : '上传 NetLog'}</button>
+        <button onClick={() => onFileLoaded(new File(['{"events":[]}'], 'large-netlog.json', { type: 'application/json' }), false, undefined, 'netlog')}>上传大 NetLog 文件</button>
+        <button onClick={() => onFileLoaded({ log: { entries: [] } }, false, undefined, 'har')}>{compact ? '追加 HAR' : '上传 HAR'}</button>
+        <button onClick={() => onFileLoaded(new File(['{} '], 'replacement.har'), false, undefined, 'har')}>追加 HAR 文件</button>
+        <button onClick={() => onFileLoaded('[worker] Success GET:https://example.com +10ms', true, undefined, 'log')}>上传 Log</button>
+        <button onClick={() => onFileLoaded(new File(['{}'], 'sample.trace'), false, undefined, 'trace')}>{compact ? '追加 Trace' : '上传 Trace'}</button>
+        {compact && <button onClick={() => onFileLoaded(new File(['{"events":[]}'], 'misleading.json'))}>追加未绑定 JSON</button>}
+      </div>
+    );
+  },
 }));
 
 jest.mock('./components/upload/UploadEntry', () => ({
@@ -206,9 +242,12 @@ jest.mock('./components/upload/UploadEntry', () => ({
     onConfirm,
     onReset,
     onCancel,
+    onContinue,
+    taskPanel,
   }: {
     state: {
       status: string;
+      progress?: { label: string };
       resolution?: {
         kind: string;
         candidate?: { parserId: string };
@@ -219,6 +258,8 @@ jest.mock('./components/upload/UploadEntry', () => ({
     onConfirm: (parserId: string) => void;
     onReset: () => void;
     onCancel: () => void;
+    onContinue: () => void;
+    taskPanel?: React.ReactNode;
   }) {
     const React = require('react');
     const { useNavigation } = require('./contexts/NavigationContext');
@@ -233,7 +274,9 @@ jest.mock('./components/upload/UploadEntry', () => ({
     return (
       <section>
         <h1>导入诊断文件</h1>
-        <span>文件不会上传服务器</span>
+        {taskPanel}
+        {state.progress && <span>{state.progress.label}</span>}
+        {state.status === 'ready' && <button onClick={onContinue}>立即查看结果</button>}
         {state.status === 'failed' ? (
           <div role="alert">{(state as { message?: string }).message}</div>
         ) : null}
@@ -292,7 +335,7 @@ jest.mock('./components/shared/AnalysisDisclaimer', () => ({ AnalysisDisclaimer:
 jest.mock('./components/shared/LoadingOverlay', () => ({ LoadingOverlay: () => null }));
 jest.mock('./components/har/HarResultPage', () => ({
   __esModule: true,
-  default: ({ fileSize }: { fileSize?: number }) => <div>HarResultPage<span data-testid="har-file-size">{fileSize ?? 'unknown'}</span></div>,
+  default: ({ fileSize, appendContent }: { fileSize?: number; appendContent?: React.ReactNode }) => <div>HarResultPage<span data-testid="har-file-size">{fileSize ?? 'unknown'}</span>{appendContent}</div>,
 }));
 jest.mock('./components/log/LogResultPage', () => ({ __esModule: true, default: () => <div>LogResultPage</div> }));
 jest.mock('./components/trace/TraceResultPage', () => ({ __esModule: true, default: () => <div>TraceResultPage</div> }));
@@ -307,10 +350,22 @@ const releaseRawDataInWorkerMock = releaseRawDataInWorker as jest.Mock;
 const exportReportMock = exportReport as jest.Mock;
 const cancelActiveTraceWorkerTaskMock = cancelActiveTraceWorkerTask as jest.Mock;
 
+async function uploadShortcut(file: File) {
+  // The native file picker is hidden behind the shortcut’s upload control.
+  // eslint-disable-next-line testing-library/no-node-access
+  const input = document.querySelector<HTMLInputElement>('.har-append-panel input[type=file]');
+  if (!input) throw new Error('Real HAR shortcut file input missing');
+  await waitFor(() => expect(input).toBeEnabled());
+  await userEvent.upload(input, file);
+}
+
 describe('App Phase 3 upload behavior', () => {
   let consoleInfoSpy: jest.SpyInstance;
 
   beforeEach(() => {
+    mockRealCompactUpload = false;
+    mockRealIntake = false;
+    mockSecondaryFileLoaded = undefined;
     consoleInfoSpy = jest.spyOn(console, 'info').mockImplementation(() => undefined);
     window.location.hash = '';
     parseUploadedInputMock.mockReset();
@@ -319,6 +374,7 @@ describe('App Phase 3 upload behavior', () => {
     largeNetlogTimeoutMock.mockReturnValue(180_000);
     releaseRawDataInWorkerMock.mockClear();
     releaseRawDataInWorkerMock.mockResolvedValue({ released: true });
+    (releaseWorkerReportBudget as jest.MockedFunction<typeof releaseWorkerReportBudget>).mockClear();
     importNetlogDatasetInWorkerMock.mockClear();
     importNetlogDatasetInWorkerMock.mockResolvedValue({ analysisId: 'dataset-1', eventCount: 1 });
     releaseNetlogDatasetInWorkerMock.mockClear();
@@ -357,7 +413,11 @@ describe('App Phase 3 upload behavior', () => {
     await userEvent.click(screen.getByText('上传 NetLog'));
 
     await waitFor(() => expect(window.location.hash).toBe('#netlog/conclusion'));
-    expect(await screen.findByText('ConclusionActionTab')).not.toBeNull();
+    const conclusion = await screen.findByText('ConclusionActionTab');
+    const disclaimer = screen.getByText('AnalysisDisclaimer');
+    expect(disclaimer.compareDocumentPosition(conclusion) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await userEvent.click(screen.getByText('切到证据链'));
+    expect(screen.queryByText('AnalysisDisclaimer')).toBeNull();
   });
 
   it('首页展示本地诊断控制台与唯一共享上传入口', () => {
@@ -365,12 +425,16 @@ describe('App Phase 3 upload behavior', () => {
     render(<App />);
 
     expect(screen.getByText('导入诊断文件')).not.toBeNull();
+    expect(screen.getByText('仅在本机处理')).not.toBeNull();
     expect(screen.getByText('文件不会上传服务器')).not.toBeNull();
+    expect(screen.getByText('2 个原始证据名额')).not.toBeNull();
+    expect(screen.queryByRole('button', { name: '采集指南' })).toBeNull();
+    expect(screen.getByRole('heading', { name: '如何采集诊断文件？' })).not.toBeNull();
     expect(screen.queryByRole('radio')).toBeNull();
     expect(screen.getAllByText('上传 NetLog')).toHaveLength(1);
     expect(screen.getByRole('heading', { name: 'IP 归属查询' })).not.toBeNull();
     expect(screen.getAllByRole('link')).toHaveLength(5);
-    expect(screen.getByText('仅采集指南 · 不支持导入')).not.toBeNull();
+    expect(screen.getByText('仅采集参考 · 当前不支持导入')).not.toBeNull();
     expect(screen.getByRole('textbox', { name: '待查询的 IP 地址' }).getAttribute('value')).toBe('');
     delete process.env.REACT_APP_ENABLE_TRACE_ANALYSIS;
   });
@@ -384,26 +448,30 @@ describe('App Phase 3 upload behavior', () => {
     });
 
     render(<App />);
-    await userEvent.click(screen.getByText('上传 HAR'));
+    await userEvent.click(await screen.findByText('上传 HAR'));
 
     await waitFor(() => expect(window.location.hash).toBe('#har/summary'));
     expect((await screen.findByTestId('har-file-size')).textContent).toBe('2');
   });
 
   it('replaces HAR file metadata on append and clears it when no source file is supplied', async () => {
+    mockRealCompactUpload = true;
     parseUploadedInputMock.mockResolvedValue({
       kind: 'har', result: { totalRequests: 1, entries: [] },
     });
     render(<App />);
     await userEvent.click(screen.getByText('上传 HAR'));
     expect((await screen.findByTestId('har-file-size')).textContent).toBe('2');
-    await userEvent.click(screen.getByText('追加 HAR 文件'));
+    await uploadShortcut(new File(['{} '], 'replacement.har'));
     await waitFor(() => expect(screen.getByTestId('har-file-size').textContent).toBe('3'));
-    await userEvent.click(screen.getByText('追加 HAR'));
+    // File selection always supplies a File. Keep the separate fileless
+    // callback contract assertion without inventing a user-facing button.
+    expect(mockSecondaryFileLoaded).toBeDefined();
+    await act(async () => mockSecondaryFileLoaded?.({ log: { entries: [] } }, false, undefined, 'har'));
     await waitFor(() => expect(screen.getByTestId('har-file-size').textContent).toBe('unknown'));
     await userEvent.click(screen.getByText('重新上传'));
     expect(screen.queryByTestId('har-file-size')).toBeNull();
-    await userEvent.click(screen.getByText('上传 HAR'));
+    await userEvent.click(await screen.findByText('上传 HAR'));
     expect((await screen.findByTestId('har-file-size')).textContent).toBe('2');
   });
 
@@ -486,6 +554,7 @@ describe('App Phase 3 upload behavior', () => {
   });
 
   it('追加 Trace 明确提示不参与 HAR/NetLog 联合诊断', async () => {
+    mockRealCompactUpload = true;
     parseUploadedInputMock
       .mockResolvedValueOnce({
         kind: 'har',
@@ -506,7 +575,7 @@ describe('App Phase 3 upload behavior', () => {
     render(<App />);
     await userEvent.click(screen.getByText('上传 HAR'));
     await waitFor(() => expect(window.location.hash).toBe('#har/summary'));
-    await userEvent.click(screen.getByText('追加 Trace'));
+    await uploadShortcut(new File(['{}'], 'sample.trace'));
 
     await waitFor(() => expect(message.warning).toHaveBeenCalledWith(
       'Trace 当前不参与 HAR/NetLog 联合诊断',
@@ -526,12 +595,13 @@ describe('App Phase 3 upload behavior', () => {
     expect(message.error).not.toHaveBeenCalled();
   });
 
-  it('新上传使旧 Trace 的 progress、success 和 error 全部失效', async () => {
+  it('独立追加 HAR 保留旧 Trace progress 和 success，仅在新文件查看其结果', async () => {
+    mockRealIntake = true;
     let resolveTrace!: (value: unknown) => void;
-    let traceProgress!: (phase: string) => void;
+    let traceOptions!: Parameters<typeof parseUploadedInput>[0];
     parseUploadedInputMock
-      .mockImplementationOnce((options: { onProgress?: (phase: string) => void }) => {
-        traceProgress = options.onProgress!;
+      .mockImplementationOnce((options: Parameters<typeof parseUploadedInput>[0]) => {
+        traceOptions = options;
         return new Promise(resolve => {
           resolveTrace = resolve;
         });
@@ -543,13 +613,22 @@ describe('App Phase 3 upload behavior', () => {
 
     render(<App />);
     await userEvent.click(screen.getByText('上传 Trace'));
+    await waitFor(() => expect(parseUploadedInputMock).toHaveBeenCalledTimes(1));
     cancelActiveTraceWorkerTaskMock.mockClear();
     await userEvent.click(screen.getByText('上传 HAR'));
-    expect(cancelActiveTraceWorkerTaskMock).toHaveBeenCalledTimes(1);
-    await waitFor(() => expect(window.location.hash).toBe('#har/summary'));
+    expect(cancelActiveTraceWorkerTaskMock).not.toHaveBeenCalled();
+    expect(parseUploadedInputMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('排队中')).toBeInTheDocument();
+    if (!traceOptions.taskId || !traceOptions.onStructuredProgress) throw new Error('Real intake progress contract missing');
+    const taskId = traceOptions.taskId;
+    act(() => traceOptions.onStructuredProgress?.(buildAnalysisProgress({
+      taskId, parserId: 'chromium-performance-trace@1',
+      phase: 'scanning-records', label: '旧 Trace 进度', mode: 'indeterminate',
+      phaseIndex: 2, phaseCount: 5, startedAt: Date.now(), updatedAt: Date.now(),
+    })));
+    expect(screen.getByText('旧 Trace 进度')).toBeInTheDocument();
 
-    traceProgress('旧 Trace 进度');
-    resolveTrace({
+    await act(async () => resolveTrace({
       kind: 'trace',
       result: {
         format: 'chromium-trace-object',
@@ -559,11 +638,79 @@ describe('App Phase 3 upload behavior', () => {
         availableFamilies: [],
         warnings: [],
       },
-    });
-    await Promise.resolve();
+    }));
+    // The session owner is a DOM identity contract, including when its contents are hidden.
+    // eslint-disable-next-line testing-library/no-node-access
+    const original = document.querySelector<HTMLElement>('[data-local-session="current"]');
+    if (!original) throw new Error('Original Trace owner missing');
+    await userEvent.click(await within(original).findByRole('button', { name: '立即查看结果' }));
+    expect(await screen.findByText('TraceResultPage')).toBeInTheDocument();
+    expect(within(original).queryByText('已导入文件与任务')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: '首页与文件任务' }));
+    // eslint-disable-next-line testing-library/no-node-access -- Scope the restored task panel to the original owner.
+    const currentTasks = original.querySelector<HTMLElement>('.local-file-tasks');
+    if (!currentTasks) throw new Error('Restored file task panel missing');
+    const harTask = within(currentTasks).getAllByRole('listitem').find(item => within(item).queryByText('sample.har'));
+    if (!harTask) throw new Error('Independent HAR task missing');
+    await waitFor(() => expect(within(harTask).getByRole('button', { name: '查看任务' })).toBeEnabled());
+    await userEvent.click(within(harTask).getByRole('button', { name: '查看任务' }));
+    // eslint-disable-next-line testing-library/no-node-access -- Verify a different owner receives the appended file.
+    const appended = document.querySelector<HTMLElement>('[data-local-session="file-session-1"]');
+    if (!appended) throw new Error('Independent HAR owner missing');
+    await userEvent.click(await within(appended).findByRole('button', { name: '立即查看结果' }));
 
     expect(window.location.hash).toBe('#har/summary');
-    expect(screen.queryByText('TraceResultPage')).toBeNull();
+    expect(within(appended).queryByText('TraceResultPage')).toBeNull();
+    expect(within(original).getByText('TraceResultPage')).toBeInTheDocument();
+    expect(traceOptions.isCancelled?.()).toBe(false);
+    expect(cancelActiveTraceWorkerTaskMock.mock.calls.some(([owner]) => owner === 'current')).toBe(false);
+  });
+
+  it.each(['reset', 'unmount'] as const)('%s rejects old Trace progress, success and error for its own lifetime', async action => {
+    mockRealIntake = true;
+    // Exercise both terminal responses with a fresh owner, not an impossible
+    // promise that succeeds and then rejects.
+    for (const terminal of ['success', 'error'] as const) {
+      let resolveTrace!: (value: unknown) => void;
+      let rejectTrace!: (error: Error) => void;
+      let traceOptions!: Parameters<typeof parseUploadedInput>[0];
+      parseUploadedInputMock.mockImplementationOnce((options: Parameters<typeof parseUploadedInput>[0]) => {
+        traceOptions = options;
+        return new Promise((resolve, reject) => { resolveTrace = resolve; rejectTrace = reject; });
+      });
+      const view = render(<App />);
+      await userEvent.click(screen.getByText('上传 Trace'));
+      await waitFor(() => expect(traceOptions.onStructuredProgress).toBeDefined());
+      cancelActiveTraceWorkerTaskMock.mockClear();
+      const hashBeforeUnmount = window.location.hash;
+      if (action === 'reset') await userEvent.click(screen.getByText('重置选择'));
+      else view.unmount();
+      expect(cancelActiveTraceWorkerTaskMock).toHaveBeenCalledTimes(1);
+      expect(cancelActiveTraceWorkerTaskMock).toHaveBeenCalledWith('current');
+      expect(traceOptions.isCancelled?.()).toBe(true);
+      if (!traceOptions.taskId) throw new Error('Real intake task ID missing');
+      const taskId = traceOptions.taskId;
+      await act(async () => {
+        traceOptions.onStructuredProgress?.(buildAnalysisProgress({
+          taskId, parserId: 'chromium-performance-trace@1', phase: 'scanning-records',
+          label: '旧 Trace 进度', mode: 'indeterminate', phaseIndex: 2, phaseCount: 5,
+          startedAt: Date.now(), updatedAt: Date.now(),
+        }));
+        if (terminal === 'success') resolveTrace({
+          kind: 'trace', result: {
+            format: 'chromium-trace-object', encoding: 'plain-json', jsonBytes: 20,
+            eventCount: 1, availableFamilies: [], warnings: [],
+          },
+        });
+        else rejectTrace(new Error('旧 Trace error'));
+      });
+      expect(screen.queryByText('旧 Trace 进度')).toBeNull();
+      expect(screen.queryByText('TraceResultPage')).toBeNull();
+      expect(screen.queryByText('旧 Trace error')).toBeNull();
+      expect(message.error).not.toHaveBeenCalled();
+      expect(window.location.hash).toBe(action === 'reset' ? '' : hashBeforeUnmount);
+      view.unmount();
+    }
   });
 
   it('新文件选择清除旧 Trace intent，旧导航不覆盖新结果', async () => {
@@ -628,6 +775,7 @@ describe('App Phase 3 upload behavior', () => {
   });
 
   it('reset 和 unmount 都取消活动 Trace Worker', async () => {
+    mockRealCompactUpload = true;
     parseUploadedInputMock
       .mockResolvedValueOnce({
         kind: 'har',
@@ -638,7 +786,8 @@ describe('App Phase 3 upload behavior', () => {
     const view = render(<App />);
     await userEvent.click(screen.getByText('上传 HAR'));
     await waitFor(() => expect(window.location.hash).toBe('#har/summary'));
-    await userEvent.click(screen.getByText('追加 Trace'));
+    await uploadShortcut(new File(['{}'], 'sample.trace'));
+    await waitFor(() => expect(parseUploadedInputMock).toHaveBeenCalledTimes(2));
     await userEvent.click(screen.getByText('重新上传'));
     expect(cancelActiveTraceWorkerTaskMock).toHaveBeenCalled();
 
@@ -681,6 +830,7 @@ describe('App Phase 3 upload behavior', () => {
   });
 
   it('先 HAR 后追加 NetLog，切到 NetLog 结论入口', async () => {
+    mockRealCompactUpload = true;
     parseUploadedInputMock
       .mockResolvedValueOnce({
         kind: 'har',
@@ -708,12 +858,13 @@ describe('App Phase 3 upload behavior', () => {
     render(<App />);
     await userEvent.click(screen.getByText('上传 HAR'));
     await waitFor(() => expect(window.location.hash).toBe('#har/summary'));
-    await userEvent.click(screen.getByText('追加 NetLog'));
+    await uploadShortcut(new File(['{"events":[]}'], 'sample.json'));
 
     await waitFor(() => expect(window.location.hash).toBe('#netlog/conclusion'));
   });
 
   it('追加 JSON 先经过格式 gateway 绑定解析器', async () => {
+    mockRealCompactUpload = true;
     parseUploadedInputMock
       .mockResolvedValueOnce({
         kind: 'har',
@@ -737,7 +888,7 @@ describe('App Phase 3 upload behavior', () => {
     render(<App />);
     await userEvent.click(screen.getByText('上传 HAR'));
     await waitFor(() => expect(window.location.hash).toBe('#har/summary'));
-    await userEvent.click(screen.getByText('追加未绑定 JSON'));
+    await uploadShortcut(new File(['{"events":[]}'], 'misleading.json'));
 
     await waitFor(() => expect(parseUploadedInputMock).toHaveBeenLastCalledWith(
       expect.objectContaining({ fileTypeHint: 'netlog' }),
@@ -913,7 +1064,7 @@ describe('App Phase 3 upload behavior', () => {
     );
   });
 
-  it('worker supported 时重置会释放全部 rawData', async () => {
+  it('worker supported 时重置只释放当前页持有的 rawData，不发送共享全局释放', async () => {
     isWorkerSupportedMock.mockReturnValue(true);
     parseUploadedInputMock.mockResolvedValue({
       kind: 'har',
@@ -929,8 +1080,9 @@ describe('App Phase 3 upload behavior', () => {
     releaseRawDataInWorkerMock.mockResolvedValue({ released: true });
     await userEvent.click(screen.getByText('重新上传'));
 
-    await waitFor(() => expect(releaseRawDataInWorkerMock).toHaveBeenCalledWith({ all: true }));
-    expect(releaseNetlogDatasetInWorkerMock).toHaveBeenCalledWith({ all: true });
+    await waitFor(() => expect(releaseRawDataInWorkerMock).toHaveBeenCalledWith({ rawDataId: 'har-1' }, expect.objectContaining({ releaseId: expect.any(String) })));
+    expect(releaseRawDataInWorkerMock).not.toHaveBeenCalledWith({ all: true });
+    expect(releaseNetlogDatasetInWorkerMock).not.toHaveBeenCalledWith({ all: true });
   });
 
   it('导出 Markdown 时会传入当前 IP 查询结论', async () => {
@@ -966,6 +1118,9 @@ describe('App Phase 3 upload behavior', () => {
         }),
       ],
     }));
+    await screen.findByRole('dialog');
+    await userEvent.click(screen.getByText('完成 IP 查询'));
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   async function loadExportFixture() {
@@ -995,6 +1150,9 @@ describe('App Phase 3 upload behavior', () => {
     await userEvent.click(screen.getByText('JSON 数据'));
     expect(downloadTextFile).not.toHaveBeenCalled();
     expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.getByText('JSON')).toBeInTheDocument();
+    expect(screen.getByText('当前 NetLog 分析结果：结构化分析数据')).toBeInTheDocument();
+    expect(screen.queryByText(/当前 Trace 分析结果/)).not.toBeInTheDocument();
     const preview = screen.getByRole('textbox', { name: '导出内容' });
     await userEvent.click(screen.getByRole('button', { name: '下载文件' }));
     const text = (downloadTextFile as jest.Mock).mock.calls[0][1];

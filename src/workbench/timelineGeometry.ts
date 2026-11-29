@@ -50,6 +50,26 @@ interface HitTestEvent {
   durationUs: number;
 }
 
+export function timelineEventOverlapsRange(
+  event: Pick<HitTestEvent, 'startUs' | 'durationUs'>,
+  range: TimelineRange,
+): boolean {
+  if (
+    !Number.isFinite(event.startUs)
+    || !Number.isFinite(event.durationUs)
+    || event.durationUs < 0
+    || !Number.isFinite(range.startUs)
+    || !Number.isFinite(range.endUs)
+    || range.startUs > range.endUs
+  ) {
+    return false;
+  }
+  const endUs = event.startUs + event.durationUs;
+  return Number.isFinite(endUs)
+    && event.startUs <= range.endUs
+    && endUs >= range.startUs;
+}
+
 export function hitTestTimelineEvent<T extends HitTestEvent>(
   events: T[],
   target: { timeUs: number; trackId: string },

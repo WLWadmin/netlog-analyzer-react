@@ -1,4 +1,7 @@
 .app-shell {
+  --app-header-height: 64px;
+  --result-navigation-height: 48px;
+  --result-sticky-top: calc(var(--app-header-height) + var(--result-navigation-height));
   min-height: 100vh;
   background: var(--bg-base);
 }
@@ -10,12 +13,13 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 61px;
-  padding: 0 20px;
+  height: var(--app-header-height);
+  padding: 0 22px;
+  gap: 12px;
   line-height: normal;
   background: var(--workbench-sidebar);
   border-bottom: 1px solid var(--workbench-border);
-  box-shadow: 0 2px 12px rgb(0 0 0 / 10%);
+  box-shadow: none;
 }
 
 .app-header-title,
@@ -41,11 +45,11 @@
   justify-content: center;
   width: 34px;
   height: 34px;
-  color: var(--accent-blue);
+  color: #176b52;
   font-size: 17px;
-  background: var(--accent-blue-soft);
-  border: 1px solid var(--accent-blue-border);
-  border-radius: var(--radius-card);
+  background: #e9f4ee;
+  border: 1px solid #c4ded3;
+  border-radius: 7px;
 }
 
 .app-header-copy {
@@ -69,6 +73,8 @@
   font-size: 11px;
   line-height: 1.3;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .app-header-theme-toggle,
@@ -105,7 +111,7 @@
   align-items: center;
   gap: 8px;
   margin-bottom: 9px;
-  color: var(--accent-blue);
+  color: var(--color-primary);
 }
 
 .secondary-upload-panel__heading span {
@@ -125,6 +131,72 @@
   min-width: 0;
 }
 
+/* NetLog's current module owns the first viewport; status details stay nearby. */
+.netlog-page .file-quality-panel { margin: 0 0 12px; padding: 0 12px; }
+.file-quality-panel__compact > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  min-height: 36px;
+  font-size: 12px;
+}
+.file-quality-panel__compact > summary > span { color: var(--text-secondary); }
+.file-quality-panel__compact .file-quality-panel__toggle { margin-left: auto; }
+.file-quality-panel__compact > summary::before { content: '›'; }
+.file-quality-panel__compact[open] > summary::before { content: '⌄'; }
+
+.file-relationships-workbench {
+  margin: 16px 24px;
+  padding: 20px;
+  min-width: 0;
+  border: 1px solid var(--workbench-border);
+  border-radius: var(--radius-panel);
+  background: var(--workbench-surface);
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.file-relationships-workbench[hidden] {
+  display: none;
+}
+
+.file-relationships-workbench h2,
+.file-relationships-workbench h3 {
+  text-wrap: balance;
+}
+
+.relationship-file-picker,
+.comparison-conditions > div,
+.relationship-identities > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-block: 12px;
+}
+
+.relationship-file-picker > span,
+.comparison-conditions > div > span {
+  min-width: 112px;
+}
+
+.relationship-file-picker .ant-select {
+  min-width: 320px;
+  max-width: 100%;
+}
+
+.comparison-conditions {
+  border: 1px solid var(--workbench-border);
+  border-radius: var(--radius-control);
+  margin-block: 16px;
+  padding: 8px 12px;
+}
+
+.relationship-return {
+  margin: 12px 24px;
+}
+
 .netlog-session-summary {
   margin-top: 16px;
   padding-top: 14px;
@@ -139,7 +211,7 @@
 }
 
 .netlog-session-summary__heading span {
-  color: var(--accent-blue);
+  color: var(--color-primary);
   font-family: var(--font-mono);
   font-size: 9px;
   font-weight: 700;
@@ -157,5 +229,28 @@
 
   .result-workbench-shell.is-collapsed + .secondary-upload-panel {
     margin-left: 78px;
+  }
+}
+
+@media (max-width: 800px) {
+  .secondary-upload-panel,
+  .result-workbench-shell.is-collapsed + .secondary-upload-panel {
+    margin-left: 78px;
+  }
+}
+
+@media (max-width: 768px) {
+  .app-shell {
+    --app-header-height: 52px;
+    --result-navigation-height: 44px;
+  }
+
+  .app-shell .app-header {
+    padding: 0 12px;
+  }
+
+  .app-header-copy h1 {
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 }

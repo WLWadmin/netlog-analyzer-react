@@ -508,3 +508,23 @@ describe('harDiagnosisToCards redirect classification', () => {
       .toEqual(harDiagnosisToCards(result, diag).map(card => card.id));
   });
 });
+
+describe('harDiagnosisToCards Server-Timing classification', () => {
+  it('does not sum overlapping Server-Timing metrics into a synthetic total', () => {
+    const cards = harDiagnosisToCards(harResult([
+      entry({ serverTiming: [{ name: 'app', dur: 400 }, { name: 'db', dur: 300 }, { name: 'total', dur: 400 }] }),
+    ]), diagnosis());
+
+    expect(cards.some(card => card.id.startsWith('har-stiming'))).toBe(false);
+  });
+
+  it('reports an individual slow metric and states that metrics are not additive', () => {
+    const card = harDiagnosisToCards(harResult([
+      entry({ serverTiming: [{ name: 'app', dur: 600 }, { name: 'db', dur: 300 }] }),
+    ]), diagnosis()).find(item => item.id.startsWith('har-stiming'));
+
+    expect(card?.conclusion).toContain('至少有一项');
+    expect(card?.conclusion).not.toContain('合计');
+    expect(card?.limitations).toContain('不同指标可能嵌套或并行，不能相加为服务端总耗时');
+  });
+});

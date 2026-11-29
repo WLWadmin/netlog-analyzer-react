@@ -5,6 +5,7 @@ export type NumericTypedArray =
 
 interface NumericTypedArrayConstructor<TArray extends NumericTypedArray> {
   new(length: number): TArray;
+  readonly BYTES_PER_ELEMENT: number;
 }
 
 export type NumericColumn = readonly number[] | ChunkedNumericColumn;
@@ -20,6 +21,7 @@ export class ChunkedNumericColumn<
   constructor(
     private readonly ArrayType: NumericTypedArrayConstructor<TArray>,
     private readonly chunkSize = DEFAULT_CHUNK_SIZE,
+    private readonly beforeAllocate?: (bytes: number) => void,
   ) {
     if (!Number.isInteger(chunkSize) || chunkSize <= 0) {
       throw new Error('chunkSize must be a positive integer');
@@ -41,6 +43,7 @@ export class ChunkedNumericColumn<
   push(value: number): void {
     const offset = this.itemCount % this.chunkSize;
     if (offset === 0) {
+      this.beforeAllocate?.(this.chunkSize * this.ArrayType.BYTES_PER_ELEMENT);
       this.chunks.push(new this.ArrayType(this.chunkSize));
     }
     this.chunks[this.chunks.length - 1][offset] = value;

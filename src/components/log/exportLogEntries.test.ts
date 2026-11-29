@@ -24,6 +24,20 @@ it('default JSON keeps the original DTO and TXT keeps all raw lines exactly with
   expect(JSON.stringify(entries)).toBe(before);
 });
 
+it('keeps the exact legacy JSON projection while original line numbers remain internal', () => {
+  const generatedAt = new Date('2026-01-01T00:00:00.000Z');
+  const original = { ...entry(), lineNumber: 42, statusText: 'recorded status' };
+  const { lineNumber, ...legacy } = original;
+  const fields: Array<keyof typeof legacy> = ['id', 'timestamp', 'timestampMs', 'worker', 'level', 'method', 'url', 'domain', 'path',
+    'status', 'statusCode', 'statusText', 'duration', 'durationText', 'friendlyName', 'headers', 'body', 'bodyRaw', 'rawLine'];
+  expect(buildLogEntriesJson([original], generatedAt)).toBe(JSON.stringify({
+    exportTime: generatedAt.toISOString(), total: 1, entries: [Object.fromEntries(fields.map(key => [key, legacy[key]]))],
+  }, null, 2));
+  expect(Object.keys(JSON.parse(buildLogEntriesJson([original], generatedAt)).entries[0]))
+    .toEqual(fields);
+  expect(original.lineNumber).toBe(lineNumber);
+});
+
 it.each(['', '/relative/private', 'unknown', 'https://[broken'])(
   'retains the recorded Go JSON URL %s', url => {
     expect(JSON.parse(buildLogEntriesJson([{ ...entry(), url }])).entries[0].url).toBe(url);

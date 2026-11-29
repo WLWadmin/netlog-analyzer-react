@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { Alert, Button, Card, Descriptions, Modal, Pagination, Space, Table, Tag, Tooltip, Typography } from 'antd';
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { Alert, Button, Card, Descriptions, Modal, Pagination, Select, Space, Table, Tag, Tooltip, Typography } from 'antd';
 import type { AnalysisResult, ParsedEvent, URLRequest } from '../../parsers/netlog/parser';
 import type { DiagnosisSummary } from '../../diagnosis/shared';
 import type { NetlogDatasetState } from '../../workers/netlogDatasetTypes';
@@ -13,7 +13,7 @@ import ProtocolTab from './ProtocolTab';
 import PerformanceTab from './PerformanceTab';
 import DiagnosisTab from './DiagnosisTab';
 import BaselineCompareTab from '../shared/BaselineCompareTab';
-import ExpertSegmentNav from './ExpertSegmentNav';
+import { EXPERT_SEGMENT_ITEMS } from './ExpertSegmentNav';
 import './netlogNavigation.css';
 import type { DataLoadedView, DnsStateView, ProxyStateView, QuicStateView, Http2StateView, SocketsStateView, CacheStateView, AltSvcStateView, StreamPoolStateView, ReportingStateView, TimelineStateView, ModulesStateView, PrerenderStateView, NetlogRawEvidenceMetadataValueView } from '../../workers/netlogDatasetViews';
 import { getNetlogDataLoadedInWorker, getNetlogDnsStateInWorker, getNetlogEventDetailInWorker, getNetlogProxyStateInWorker, getNetlogQuicStateInWorker, getNetlogHttp2StateInWorker, getNetlogSocketsStateInWorker, getNetlogCacheStateInWorker, getNetlogAltSvcStateInWorker, getNetlogStreamPoolStateInWorker, getNetlogReportingStateInWorker, getNetlogTimelineStateInWorker, getNetlogModulesStateInWorker, getNetlogPrerenderStateInWorker, getNetlogRawEvidenceMetadataInWorker } from '../../workers/workerClient';
@@ -21,13 +21,23 @@ import { Bar, BarChart, CartesianGrid, Cell, Legend, ResponsiveContainer, Toolti
 import { formatNetlogWallTime, formatNetlogWallTimeRange } from '../../utils/netlogTime';
 import { useNetlogStatePaging } from '../../hooks/useNetlogStatePaging';
 import { stateRowCount } from '../../workers/netlogStatePaging';
+import { useFileViewPosition, useFileViewState } from '../../contexts/useFileViewState';
+import { useNavigation } from '../../contexts/NavigationContext';
+import { getFileIdentity, sameFileIdentity } from '../../contexts/fileIdentity';
+
+const ExpertFileContext = createContext<object | undefined>(undefined);
+function useExpertFile(analysisId: string) {
+  const result = useContext(ExpertFileContext);
+  return useMemo(() => result ?? { analysisId }, [result, analysisId]);
+}
 
 interface ExpertAnalysisTabProps {
   result: AnalysisResult;
   events: ParsedEvent[];
   urlRequests: URLRequest[];
   activeSubTab?: string;
-  onSubTabChange: (key: string) => void;
+  networkModule: DatasetNetworkModule;
+  onNetworkModuleChange: (module: DatasetNetworkModule) => void;
   onNavigateToSource: (sourceId: number | string) => void;
   onNavigateToSourceChain: (sourceId: number | string) => void;
   diagnosisSummary?: DiagnosisSummary;
@@ -42,7 +52,7 @@ interface SourceNavigationProps {
   onNavigateToSourceChain: (sourceId: number | string) => void;
 }
 
-const EXPERT_TABS = ['data-loaded', 'events', 'source-chain', 'timeline', 'security', 'network-state', 'performance', 'baseline', 'report'];
+const EXPERT_TABS = new Set(EXPERT_SEGMENT_ITEMS.map(item => item.key));
 
 const formatMb = (value?: number) => {
   if (!value) return '0 MB';
@@ -153,21 +163,12 @@ const EvidenceSectionTitle: React.FC<{ title: string; tier: EvidenceTier }> = ({
   </Space>
 );
 
-const ExpertEvidencePriorityGuide: React.FC<{
-  activeKey: string;
-  onJump: (key: string) => void;
-}> = ({ activeKey, onJump }) => {
-  const jumpButton = (key: string, label: string) => (
-    <Button size="small" type={activeKey === key ? 'primary' : 'default'} onClick={() => onJump(key)}>
-      {label}
-    </Button>
-  );
-
-  return (
+const ExpertEvidencePriorityGuide: React.FC = () => (
     <section className="expert-evidence-guide" aria-label="专家证据优先级">
+      <details>
+      <summary><span><strong>定位、验证与背景证据的区别及排查顺序</strong><small>先看失败请求和错误码，再沿 Source Chain 复核。</small></span></summary>
       <div className="expert-evidence-guide__header">
         <div>
-          <div className="expert-evidence-guide__eyebrow">Evidence Priority</div>
           <div className="expert-evidence-guide__title">先看能定位问题的证据，再看验证线索和背景指标</div>
         </div>
         <Typography.Text type="secondary" className="expert-evidence-guide__hint">
@@ -182,11 +183,6 @@ const ExpertEvidencePriorityGuide: React.FC<{
             <li>request-scoped DNS、Proxy、Socket、TLS、HTTP/2、QUIC 错误</li>
             <li>能跳 source chain 或 raw event 的证据</li>
           </ul>
-          <Space size={8} wrap>
-            {jumpButton('events', '看 Events')}
-            {jumpButton('source-chain', '看 Source Chain')}
-            {jumpButton('network-state', '看 State 错误')}
-          </Space>
         </div>
         <div className="expert-evidence-guide__lane expert-evidence-guide__lane--validation">
           <EvidenceSectionTitle title="验证线索" tier="validation" />
@@ -195,10 +191,6 @@ const ExpertEvidencePriorityGuide: React.FC<{
             <li>DNS server / DoH candidate / Proxy config</li>
             <li>QUIC、HTTP/2、Alt-Svc、连接池状态</li>
           </ul>
-          <Space size={8} wrap>
-            {jumpButton('network-state', '看 Network State')}
-            {jumpButton('security', '看协议/TLS')}
-          </Space>
         </div>
         <div className="expert-evidence-guide__lane expert-evidence-guide__lane--background">
           <EvidenceSectionTitle title="背景指标" tier="background" />
@@ -207,11 +199,6 @@ const ExpertEvidencePriorityGuide: React.FC<{
             <li>Top event/source types 和 metadata 是否缺失</li>
             <li>Timeline、Performance 聚合统计、Reporting/NEL、Cache 概览</li>
           </ul>
-          <Space size={8} wrap>
-            {jumpButton('data-loaded', '看 Data Loaded')}
-            {jumpButton('timeline', '看 Timeline')}
-            {jumpButton('performance', '看 Performance')}
-          </Space>
         </div>
       </div>
       <div className="expert-evidence-guide__workflow" aria-label="推荐排查顺序">
@@ -223,9 +210,9 @@ const ExpertEvidencePriorityGuide: React.FC<{
         <span className="expert-evidence-guide__arrow">→</span>
         <span className="expert-evidence-guide__step">4. Raw Evidence 复核</span>
       </div>
+      </details>
     </section>
-  );
-};
+);
 
 const StateGapCard: React.FC<{ title: string; description: string; dataset?: NetlogDatasetState }> = ({ title, description, dataset }) => (
   <Card title={title} bordered={false}>
@@ -264,8 +251,8 @@ function datasetStatusDescription(dataset?: NetlogDatasetState): { type: 'succes
   }
   return {
     type: 'warning',
-    message: '当前展示的是大文件 summary preview',
-    description: '已生成初步摘要，但 Events、DNS、Proxy、QUIC、HTTP/2、Sockets 等专家证据尚未由完整 Dataset 接管。系统将自动在后台构建 Dataset 索引。',
+    message: 'Dataset 未就绪，当前展示解析记录或摘要样本',
+    description: '完整 Dataset 尚未接管专家证据，当前可查范围以已保留的解析记录或摘要样本为准。请到 Data Loaded 查看状态，并在索引入口可用时启动索引。',
   };
 }
 
@@ -381,7 +368,7 @@ const DatasetDataLoadedCard: React.FC<{ analysisId: string }> = ({ analysisId })
 
 const DatasetDnsStateCard: React.FC<{ analysisId: string } & SourceNavigationProps> = ({ analysisId, onNavigateToSource, onNavigateToSourceChain }) => {
   const [view, setView] = useState<DnsStateView | undefined>();
-  const { statePage, pagination } = useNetlogStatePaging(view);
+  const { statePage, pagination } = useNetlogStatePaging(useExpertFile(analysisId), 'dns', view);
   const [error, setError] = useState<string | undefined>();
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -598,7 +585,7 @@ const DatasetDnsStateCard: React.FC<{ analysisId: string } & SourceNavigationPro
 
 const DatasetProxyStateCard: React.FC<{ analysisId: string } & SourceNavigationProps> = ({ analysisId, onNavigateToSource, onNavigateToSourceChain }) => {
   const [view, setView] = useState<ProxyStateView | undefined>();
-  const { statePage, pagination } = useNetlogStatePaging(view);
+  const { statePage, pagination } = useNetlogStatePaging(useExpertFile(analysisId), 'proxy', view);
   const [error, setError] = useState<string | undefined>();
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -777,7 +764,7 @@ const DatasetProxyStateCard: React.FC<{ analysisId: string } & SourceNavigationP
 
 const DatasetQuicStateCard: React.FC<{ analysisId: string } & SourceNavigationProps> = ({ analysisId, onNavigateToSource, onNavigateToSourceChain }) => {
   const [view, setView] = useState<QuicStateView | undefined>();
-  const { statePage, pagination } = useNetlogStatePaging(view);
+  const { statePage, pagination } = useNetlogStatePaging(useExpertFile(analysisId), 'quic', view);
   const [error, setError] = useState<string | undefined>();
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -936,7 +923,7 @@ const DatasetQuicStateCard: React.FC<{ analysisId: string } & SourceNavigationPr
 
 const DatasetHttp2StateCard: React.FC<{ analysisId: string } & SourceNavigationProps> = ({ analysisId, onNavigateToSource, onNavigateToSourceChain }) => {
   const [view, setView] = useState<Http2StateView | undefined>();
-  const { statePage, pagination } = useNetlogStatePaging(view);
+  const { statePage, pagination } = useNetlogStatePaging(useExpertFile(analysisId), 'http2', view);
   const [error, setError] = useState<string | undefined>();
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -1118,7 +1105,7 @@ const DatasetHttp2StateCard: React.FC<{ analysisId: string } & SourceNavigationP
 
 const DatasetSocketsStateCard: React.FC<{ analysisId: string } & SourceNavigationProps> = ({ analysisId, onNavigateToSource, onNavigateToSourceChain }) => {
   const [view, setView] = useState<SocketsStateView | undefined>();
-  const { statePage, pagination } = useNetlogStatePaging(view);
+  const { statePage, pagination } = useNetlogStatePaging(useExpertFile(analysisId), 'sockets', view);
   const [error, setError] = useState<string | undefined>();
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -1286,7 +1273,7 @@ const DatasetSocketsStateCard: React.FC<{ analysisId: string } & SourceNavigatio
 
 const DatasetCacheStateCard: React.FC<{ analysisId: string } & SourceNavigationProps> = ({ analysisId, onNavigateToSource, onNavigateToSourceChain }) => {
   const [view, setView] = useState<CacheStateView | undefined>();
-  const { statePage, pagination } = useNetlogStatePaging(view);
+  const { statePage, pagination } = useNetlogStatePaging(useExpertFile(analysisId), 'cache', view);
   const [error, setError] = useState<string | undefined>();
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -1423,7 +1410,7 @@ const DatasetCacheStateCard: React.FC<{ analysisId: string } & SourceNavigationP
 
 const DatasetAltSvcStateCard: React.FC<{ analysisId: string } & SourceNavigationProps> = ({ analysisId, onNavigateToSource, onNavigateToSourceChain }) => {
   const [view, setView] = useState<AltSvcStateView | undefined>();
-  const { statePage, pagination } = useNetlogStatePaging(view);
+  const { statePage, pagination } = useNetlogStatePaging(useExpertFile(analysisId), 'alt-svc', view);
   const [error, setError] = useState<string | undefined>();
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -1526,7 +1513,7 @@ const DatasetAltSvcStateCard: React.FC<{ analysisId: string } & SourceNavigation
 
 const DatasetStreamPoolStateCard: React.FC<{ analysisId: string } & SourceNavigationProps> = ({ analysisId, onNavigateToSource, onNavigateToSourceChain }) => {
   const [view, setView] = useState<StreamPoolStateView | undefined>();
-  const { statePage, pagination } = useNetlogStatePaging(view);
+  const { statePage, pagination } = useNetlogStatePaging(useExpertFile(analysisId), 'stream-pool', view);
   const [error, setError] = useState<string | undefined>();
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -1630,7 +1617,7 @@ const DatasetStreamPoolStateCard: React.FC<{ analysisId: string } & SourceNaviga
 
 const DatasetReportingStateCard: React.FC<{ analysisId: string } & SourceNavigationProps> = ({ analysisId, onNavigateToSource, onNavigateToSourceChain }) => {
   const [view, setView] = useState<ReportingStateView | undefined>();
-  const { statePage, pagination } = useNetlogStatePaging(view);
+  const { statePage, pagination } = useNetlogStatePaging(useExpertFile(analysisId), 'reporting', view);
   const [error, setError] = useState<string | undefined>();
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -1736,22 +1723,30 @@ const DatasetReportingStateCard: React.FC<{ analysisId: string } & SourceNavigat
   );
 };
 
-const DatasetTimelineStateCard: React.FC<{ analysisId: string } & SourceNavigationProps> = ({ analysisId, onNavigateToSource, onNavigateToSourceChain }) => {
+export const DatasetTimelineStateCard: React.FC<{ analysisId: string } & SourceNavigationProps> = ({ analysisId, onNavigateToSource, onNavigateToSourceChain }) => {
+  const owner = useExpertFile(analysisId);
   const [view, setView] = useState<TimelineStateView | undefined>();
+  const [viewOwner, setViewOwner] = useState<string | undefined>();
   const [error, setError] = useState<string | undefined>();
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailText, setDetailText] = useState('');
-  const [selectedBucketIndex, setSelectedBucketIndex] = useState<number | undefined>();
+  const detailSeqRef = useRef(0);
+  const [selectedBucketIndex, setSelectedBucketIndex] = useFileViewState<number | undefined>(owner, 'netlog-timeline', 'bucket', undefined);
   const [windowView, setWindowView] = useState<TimelineStateView>();
   const [windowError, setWindowError] = useState(false);
-  const [sourcePage, setSourcePage] = useState(1);
-  const [errorPage, setErrorPage] = useState(1);
+  const [sourcePage, setSourcePage] = useFileViewState(owner, 'netlog-timeline', 'sourcePage', 1);
+  const [errorPage, setErrorPage] = useFileViewState(owner, 'netlog-timeline', 'errorPage', 1);
   const selectedBucket = selectedBucketIndex === undefined
     ? undefined : view?.buckets.find(bucket => bucket.index === selectedBucketIndex);
 
   useEffect(() => {
-    if (!view) return;
+    if (!view || viewOwner !== analysisId) return;
+    if (!selectedBucket && sourcePage === 1 && errorPage === 1) {
+      setWindowView(view);
+      setWindowError(false);
+      return;
+    }
     let cancelled = false;
     setWindowView(undefined);
     setWindowError(false);
@@ -1764,7 +1759,7 @@ const DatasetTimelineStateCard: React.FC<{ analysisId: string } & SourceNavigati
     }).then(next => { if (!cancelled) setWindowView(next); })
       .catch(() => { if (!cancelled) setWindowError(true); });
     return () => { cancelled = true; };
-  }, [analysisId, view, selectedBucket, sourcePage, errorPage]);
+  }, [analysisId, view, viewOwner, selectedBucket, sourcePage, errorPage]);
 
   const selectBucket = (index?: number) => {
     setSelectedBucketIndex(index);
@@ -1774,30 +1769,48 @@ const DatasetTimelineStateCard: React.FC<{ analysisId: string } & SourceNavigati
 
   useEffect(() => {
     let cancelled = false;
+    detailSeqRef.current += 1;
     setView(undefined);
+    setViewOwner(undefined);
     setError(undefined);
-    setSelectedBucketIndex(undefined);
+    setWindowView(undefined);
+    setWindowError(false);
+    setDetailOpen(false);
+    setDetailLoading(false);
+    setDetailText('');
     getNetlogTimelineStateInWorker({ analysisId })
-      .then(next => { if (!cancelled) setView(next); })
+      .then(next => {
+        if (!cancelled) {
+          setViewOwner(analysisId);
+          setView(next);
+        }
+      })
       .catch(err => { if (!cancelled) setError((err as Error).message); });
     return () => { cancelled = true; };
   }, [analysisId]);
 
   if (error) return <Alert type="warning" showIcon message="Dataset Timeline State 读取失败" description={error} />;
-  if (!view) return <Alert type="info" showIcon message="正在读取 Dataset Timeline State 视图" />;
+  if (!view || viewOwner !== analysisId) {
+    return <Alert type="info" showIcon message="正在读取 Dataset Timeline State 视图" />;
+  }
 
   const openEventDetail = async (eventId?: number) => {
     if (eventId === undefined) return;
+    const detailSeq = ++detailSeqRef.current;
     setDetailOpen(true);
     setDetailLoading(true);
     setDetailText('');
     try {
       const raw = await getNetlogEventDetailInWorker({ analysisId, eventId });
-      setDetailText(JSON.stringify(raw, null, 2));
+      if (detailSeq === detailSeqRef.current) {
+        setDetailText(JSON.stringify(raw, null, 2));
+      }
     } catch (err) {
-      setDetailText('读取失败：' + (err as Error).message);
+      if (detailSeq === detailSeqRef.current) {
+        setDetailText('读取失败：' + (err as Error).message);
+      }
     } finally {
-      setDetailLoading(false);
+      if (detailSeq === detailSeqRef.current) setDetailLoading(false);
     }
   };
 
@@ -1811,7 +1824,11 @@ const DatasetTimelineStateCard: React.FC<{ analysisId: string } & SourceNavigati
   }));
   const selectedSourceActivity = windowView?.sourceActivity ?? [];
   const selectedNotableEvents = windowView?.notableEvents ?? [];
-  const bucketRows = selectedBucket ? [selectedBucket] : errorBuckets;
+  const bucketRows = selectedBucket
+    ? [selectedBucket]
+    : errorBuckets.length > 0
+      ? errorBuckets
+      : view.buckets.slice(0, 20);
   const handleChartClick = (state: any) => {
     const bucketIndex = state?.activePayload?.[0]?.payload?.index;
     if (typeof bucketIndex === 'number') selectBucket(bucketIndex);
@@ -1824,48 +1841,81 @@ const DatasetTimelineStateCard: React.FC<{ analysisId: string } & SourceNavigati
           type="info"
           showIcon
           message="Timeline View 展示全文件事件密度和错误密度"
-          description="点击时间窗口，从完整索引查询该窗口的 source 和错误事件；列表分页保留全部结果。错误密度不能单独说明根因，请结合 Source Chain 和原始事件复核。"
+          description="选择时间窗口后，从完整索引查询该窗口的 source 和错误事件；列表分页保留全部结果。请求总生命周期与内部操作 dt 是不同事实，内部操作只按相同 source.id 和事件类型的 BEGIN/END 配对，阶段不可简单相加。"
         />
         {view.evidenceGaps.length > 0 && (
           <Alert type={view.notableEvents.length > 0 ? 'warning' : 'info'} showIcon message="Evidence gaps" description={view.evidenceGaps.join('；')} />
         )}
         <Descriptions column={2} size="small">
-          <Descriptions.Item label="Time range">{formatNetlogWallTimeRange(view.timeRange.start, view.timeRange.end, view.timeTickOffset)}</Descriptions.Item>
-          <Descriptions.Item label="Duration">{view.timeRange.duration} ms</Descriptions.Item>
-          <Descriptions.Item label="Bucket size">{view.bucketSizeMs} ms</Descriptions.Item>
+          <Descriptions.Item label="Time range">
+            {view.timeRange.available
+              ? formatNetlogWallTimeRange(view.timeRange.start, view.timeRange.end, view.timeTickOffset)
+              : '无有效时间'}
+          </Descriptions.Item>
+          <Descriptions.Item label="Duration">{view.timeRange.available ? `${view.timeRange.duration} ms` : '无法计算'}</Descriptions.Item>
+          <Descriptions.Item label="有效时间事件">{view.timeCoverage.timedEventCount.toLocaleString()}</Descriptions.Item>
+          <Descriptions.Item label="缺失时间事件">{view.timeCoverage.untimedEventCount.toLocaleString()}</Descriptions.Item>
+          <Descriptions.Item label="Bucket size">{view.timeRange.available ? `${view.bucketSizeMs} ms` : '不可用'}</Descriptions.Item>
           <Descriptions.Item label="Buckets">{view.buckets.length}</Descriptions.Item>
           <Descriptions.Item label="Error samples">{view.notableEvents.length}</Descriptions.Item>
         </Descriptions>
-        <div style={{ width: '100%', height: 300 }}>
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={chartData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }} onClick={handleChartClick}>
-              <CartesianGrid strokeDasharray="3 3" />
-              <XAxis dataKey="label" interval={Math.max(0, Math.floor(chartData.length / 12) - 1)} />
-              <YAxis yAxisId="events" />
-              <YAxis yAxisId="errors" orientation="right" />
-              <RechartsTooltip
-                formatter={(value, name) => [Number(value || 0).toLocaleString(), name === 'eventCount' ? 'Events' : 'Errors']}
-                labelFormatter={(_, payload) => {
-                  const bucket = payload?.[0]?.payload;
-                  return bucket ? `Bucket #${bucket.index} · ${formatNetlogWallTimeRange(bucket.start, bucket.end, view.timeTickOffset)}` : '';
-                }}
-              />
-              <Legend />
-              <Bar yAxisId="events" dataKey="eventCount" name="Events" fill="#1677ff" cursor="pointer">
-                {chartData.map(bucket => (
-                  <Cell key={`event-${bucket.index}`} fill={bucket.index === selectedBucketIndex ? '#0958d9' : '#69b1ff'} />
-                ))}
-              </Bar>
-              <Bar yAxisId="errors" dataKey="errorCount" name="Errors" fill="#ff4d4f" cursor="pointer">
-                {chartData.map(bucket => (
-                  <Cell key={`error-${bucket.index}`} fill={bucket.index === selectedBucketIndex ? '#a8071a' : '#ff7875'} />
-                ))}
-              </Bar>
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
+        <Select<number>
+          aria-label="选择 Timeline 时间窗口"
+          allowClear
+          disabled={!view.timeRange.available}
+          placeholder={view.timeRange.available ? '选择时间窗口' : '没有可选时间窗口'}
+          value={selectedBucketIndex}
+          onChange={value => selectBucket(value)}
+          onClear={() => selectBucket()}
+          style={{ width: 'min(100%, 520px)' }}
+          options={view.buckets.map(bucket => ({
+            value: bucket.index,
+            label: `#${bucket.index} · ${formatNetlogWallTimeRange(bucket.start, bucket.end, view.timeTickOffset)} · ${bucket.eventCount} events / ${bucket.errorCount} errors`,
+          }))}
+        />
+        {view.timeRange.available ? (
+          <div
+            role="img"
+            aria-label={`Timeline 共 ${view.buckets.length} 个时间窗口，${view.timeCoverage.timedEventCount} 个有时间事件；可使用上方选择框查看窗口明细。`}
+            style={{ width: '100%', height: 300 }}
+          >
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={chartData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }} onClick={handleChartClick}>
+                <CartesianGrid strokeDasharray="3 3" />
+                <XAxis dataKey="label" interval={Math.max(0, Math.floor(chartData.length / 12) - 1)} />
+                <YAxis yAxisId="events" />
+                <YAxis yAxisId="errors" orientation="right" />
+                <RechartsTooltip
+                  formatter={(value, name) => [Number(value || 0).toLocaleString(), name === 'eventCount' ? 'Events' : 'Errors']}
+                  labelFormatter={(_, payload) => {
+                    const bucket = payload?.[0]?.payload;
+                    return bucket ? `Bucket #${bucket.index} · ${formatNetlogWallTimeRange(bucket.start, bucket.end, view.timeTickOffset)}` : '';
+                  }}
+                />
+                <Legend />
+                <Bar yAxisId="events" dataKey="eventCount" name="Events" fill="var(--color-info)" cursor="pointer">
+                  {chartData.map(bucket => (
+                    <Cell key={`event-${bucket.index}`} fill={bucket.index === selectedBucketIndex ? 'var(--color-primary)' : 'var(--color-info)'} />
+                  ))}
+                </Bar>
+                <Bar yAxisId="errors" dataKey="errorCount" name="Errors" fill="var(--color-error)" cursor="pointer">
+                  {chartData.map(bucket => (
+                    <Cell key={`error-${bucket.index}`} fill="var(--color-error)" />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        ) : (
+          <Alert
+            type="warning"
+            showIcon
+            message="当前文件没有可绘制的事件时间"
+            description="事件仍可按 Source ID、Event ID 和原始字节范围查询；不能把缺失时间补成 0ms。"
+          />
+        )}
         <Space wrap>
-          <Typography.Text type="secondary">
+          <Typography.Text type="secondary" role="status" aria-live="polite">
             {selectedBucket
               ? `已选中 bucket #${selectedBucket.index}：${formatNetlogWallTimeRange(selectedBucket.start, selectedBucket.end, view.timeTickOffset)}，${selectedBucket.eventCount.toLocaleString()} events，${selectedBucket.errorCount.toLocaleString()} errors`
               : '未选择 bucket，当前下方展示错误最多的时间窗口和全局 source 活动。'}
@@ -1934,7 +1984,17 @@ const DatasetTimelineStateCard: React.FC<{ analysisId: string } & SourceNavigati
           locale={{ emptyText: '未发现错误事件样例' }}
         />
       </Space>
-      <Modal title="Raw Event Detail" open={detailOpen} onCancel={() => setDetailOpen(false)} footer={null} width={900}>
+      <Modal
+        title="Raw Event Detail"
+        open={detailOpen}
+        onCancel={() => {
+          detailSeqRef.current += 1;
+          setDetailOpen(false);
+          setDetailLoading(false);
+        }}
+        footer={null}
+        width={900}
+      >
         <pre style={{ maxHeight: 600, overflow: 'auto', whiteSpace: 'pre-wrap' }}>
           {detailLoading ? '正在读取...' : detailText}
         </pre>
@@ -1945,7 +2005,7 @@ const DatasetTimelineStateCard: React.FC<{ analysisId: string } & SourceNavigati
 
 const DatasetModulesStateCard: React.FC<{ analysisId: string } & SourceNavigationProps> = ({ analysisId, onNavigateToSource, onNavigateToSourceChain }) => {
   const [view, setView] = useState<ModulesStateView | undefined>();
-  const { statePage, pagination } = useNetlogStatePaging(view);
+  const { statePage, pagination } = useNetlogStatePaging(useExpertFile(analysisId), 'modules', view);
   const [error, setError] = useState<string | undefined>();
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -2031,7 +2091,7 @@ const DatasetModulesStateCard: React.FC<{ analysisId: string } & SourceNavigatio
 
 const DatasetPrerenderStateCard: React.FC<{ analysisId: string } & SourceNavigationProps> = ({ analysisId, onNavigateToSource, onNavigateToSourceChain }) => {
   const [view, setView] = useState<PrerenderStateView | undefined>();
-  const { statePage, pagination } = useNetlogStatePaging(view);
+  const { statePage, pagination } = useNetlogStatePaging(useExpertFile(analysisId), 'prerender', view);
   const [error, setError] = useState<string | undefined>();
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -2120,34 +2180,41 @@ const DatasetPrerenderStateCard: React.FC<{ analysisId: string } & SourceNavigat
 };
 
 const NETWORK_STATE_MODULES = [
-  { label: 'DNS', hint: '验证解析结果、缓存与可达性；DNS server 与 answer 分别复核。', component: DatasetDnsStateCard },
-  { label: '代理 / PAC', hint: '验证实际代理配置与回退；配置存在不等于代理故障。', component: DatasetProxyStateCard },
-  { label: 'Sockets', hint: '验证连接、TLS 与连接池等待，按 source 追溯错误。', component: DatasetSocketsStateCard },
-  { label: 'HTTP/2', hint: '验证流重置和 GOAWAY，结合请求终态判断影响。', component: DatasetHttp2StateCard },
-  { label: 'QUIC', hint: '验证会话错误和回退，不能仅凭协议错误认定请求失败。', component: DatasetQuicStateCard },
-  { label: 'Cache', hint: '验证缓存读写与失效，缓存未命中不等于网络故障。', component: DatasetCacheStateCard },
-  { label: 'Alt-Svc', hint: '验证替代服务候选和失效记录。', component: DatasetAltSvcStateCard },
-  { label: 'Stream Pool', hint: '验证连接分配、复用及等待。', component: DatasetStreamPoolStateCard },
-  { label: 'Reporting', hint: '查看报告与 NEL 背景证据。', component: DatasetReportingStateCard },
-  { label: 'Modules', hint: '查看环境模块背景证据。', component: DatasetModulesStateCard },
-  { label: 'Prerender', hint: '查看预渲染生命周期背景证据。', component: DatasetPrerenderStateCard },
-];
+  { key: 'dns', label: 'DNS', hint: '验证解析结果、缓存与可达性；DNS server 与 answer 分别复核。', component: DatasetDnsStateCard },
+  { key: 'proxy', label: '代理 / PAC', hint: '验证实际代理配置与回退；配置存在不等于代理故障。', component: DatasetProxyStateCard },
+  { key: 'sockets', label: 'Sockets', hint: '验证连接、TLS 与连接池等待，按 source 追溯错误。', component: DatasetSocketsStateCard },
+  { key: 'http2', label: 'HTTP/2', hint: '验证流重置和 GOAWAY，结合请求终态判断影响。', component: DatasetHttp2StateCard },
+  { key: 'quic', label: 'QUIC', hint: '验证会话错误和回退，不能仅凭协议错误认定请求失败。', component: DatasetQuicStateCard },
+  { key: 'cache', label: 'Cache', hint: '验证缓存读写与失效，缓存未命中不等于网络故障。', component: DatasetCacheStateCard },
+  { key: 'alt-svc', label: 'Alt-Svc', hint: '验证替代服务候选和失效记录。', component: DatasetAltSvcStateCard },
+  { key: 'stream-pool', label: 'Stream Pool', hint: '验证连接分配、复用及等待。', component: DatasetStreamPoolStateCard },
+  { key: 'reporting', label: 'Reporting', hint: '查看报告与 NEL 背景证据。', component: DatasetReportingStateCard },
+  { key: 'modules', label: 'Modules', hint: '查看环境模块背景证据。', component: DatasetModulesStateCard },
+  { key: 'prerender', label: 'Prerender', hint: '查看预渲染生命周期背景证据。', component: DatasetPrerenderStateCard },
+] as const;
 
-const DatasetNetworkState: React.FC<{ analysisId: string } & SourceNavigationProps> = props => {
-  const [selected, setSelected] = useState(0);
-  const module = NETWORK_STATE_MODULES[selected];
+export type DatasetNetworkModule = typeof NETWORK_STATE_MODULES[number]['key'];
+
+const DatasetNetworkState: React.FC<{
+  analysisId: string;
+  selected: DatasetNetworkModule;
+  onSelect: (module: DatasetNetworkModule) => void;
+} & SourceNavigationProps> = ({ selected, onSelect, ...props }) => {
+  const module = NETWORK_STATE_MODULES.find(item => item.key === selected) ?? NETWORK_STATE_MODULES[0];
   const Detail = module.component;
+  const peers = selected === 'http2' || selected === 'quic' ? ['http2', 'quic']
+    : selected === 'sockets' || selected === 'cache' ? ['sockets', 'cache'] : [];
   return (
     <div className="netlog-network-state-panel">
-      <Alert type="info" showIcon message="按问题选择验证证据"
-        description="默认展示 DNS，点击下方按钮可切换其他状态明细。默认项不代表故障判断；未打开的模块不能视为正常。优先从失败请求的 source 追溯，再选择对应协议验证。" />
-      <Space wrap>
-        {NETWORK_STATE_MODULES.map((item, index) => (
-          <Button key={item.label} aria-pressed={selected === index} type={selected === index ? 'primary' : 'default'} onClick={() => setSelected(index)}>
-            {item.label}
-          </Button>
-        ))}
-      </Space>
+      {peers.length > 0 && (
+        <Space wrap role="group" aria-label="当前模块视图">
+          {NETWORK_STATE_MODULES.filter(item => peers.includes(item.key)).map(item => (
+            <Button key={item.key} aria-pressed={selected === item.key} onClick={() => onSelect(item.key)}>
+              {item.label}
+            </Button>
+          ))}
+        </Space>
+      )}
       <Typography.Text type="secondary">{module.hint}</Typography.Text>
       <Detail key={`${props.analysisId}-${selected}`} {...props} />
     </div>
@@ -2159,7 +2226,8 @@ const ExpertAnalysisTab: React.FC<ExpertAnalysisTabProps> = ({
   events,
   urlRequests,
   activeSubTab,
-  onSubTabChange,
+  networkModule,
+  onNetworkModuleChange,
   onNavigateToSource,
   onNavigateToSourceChain,
   diagnosisSummary,
@@ -2168,7 +2236,20 @@ const ExpertAnalysisTab: React.FC<ExpertAnalysisTabProps> = ({
   canStartDatasetIndexing,
   onStartDatasetIndexing,
 }) => {
-  const activeKey = activeSubTab && EXPERT_TABS.includes(activeSubTab) ? activeSubTab : 'data-loaded';
+  const activeKey = activeSubTab && EXPERT_TABS.has(activeSubTab) ? activeSubTab : 'data-loaded';
+  const containerRef = useRef<HTMLDivElement>(null);
+  useFileViewPosition(result, `netlog-expert-${activeKey}`, containerRef);
+  const { intent, consumeIntent } = useNavigation();
+  useEffect(() => {
+    // Non-event expert views have no leaf intent consumer. Finish the return
+    // transaction after their retained controls/position have been restored,
+    // so a subsequent manual navigation is not redirected by the old intent.
+    if (intent?.restoring && (!intent.fileType || intent.fileType === 'netlog')
+      && intent.tab === `expert/${activeKey}`
+      && (!intent.targetFile || sameFileIdentity(intent.targetFile, getFileIdentity(result)))) {
+      consumeIntent(intent.id);
+    }
+  }, [intent, consumeIntent, activeKey, result]);
   const { loading: diagnosisLoadingState, diagnosisSummary: sharedDiagnosisSummary } = useNetlogDiagnosisSummary(result, events);
   const effectiveDiagnosisSummary = diagnosisSummary || sharedDiagnosisSummary;
   const effectiveDiagnosisLoading = diagnosisLoading ?? diagnosisLoadingState;
@@ -2243,13 +2324,16 @@ const ExpertAnalysisTab: React.FC<ExpertAnalysisTabProps> = ({
       </Card>
     ),
     events: dataset?.status === 'ready' && dataset.analysisId
-      ? <DatasetEventsTab analysisId={dataset.analysisId} />
-      : <EventsTab events={events} timeTickOffset={result.timeTickOffset} />,
+      ? <DatasetEventsTab analysisId={dataset.analysisId} result={result} />
+      : <><Alert type="warning" message="当前 Events 可查范围"
+        description={`当前仅可查询已保留的 ${events.length.toLocaleString()} 条事件${result.largeFileMode?.enabled ? '摘要样本；未保留范围未知，零命中不代表全文件无结果' : '解析记录；异常或隔离记录请从原始证据复核'}。Dataset 就绪后可按完整索引查询。`} />
+        <EventsTab events={events} timeTickOffset={result.timeTickOffset} result={result} /></>,
     'source-chain': (
       dataset?.status === 'ready' && dataset.analysisId
         ? (
           <DatasetSourceChainViewer
             analysisId={dataset.analysisId}
+            result={result}
             onNavigateToSource={(sourceId) => onNavigateToSource(sourceId)}
           />
         )
@@ -2279,7 +2363,8 @@ const ExpertAnalysisTab: React.FC<ExpertAnalysisTabProps> = ({
       </div>
     ),
     'network-state': dataset?.status === 'ready' && dataset.analysisId
-      ? <DatasetNetworkState analysisId={dataset.analysisId} onNavigateToSource={onNavigateToSource} onNavigateToSourceChain={onNavigateToSourceChain} />
+      ? <DatasetNetworkState analysisId={dataset.analysisId} selected={networkModule} onSelect={onNetworkModuleChange}
+          onNavigateToSource={onNavigateToSource} onNavigateToSourceChain={onNavigateToSourceChain} />
       : <StateGapCard title="网络状态" dataset={dataset} description="完整索引就绪后，可选择 DNS、代理、连接及协议状态进行证据复核。" />,
     performance: <PerformanceTab result={result} />,
     baseline: (
@@ -2305,27 +2390,26 @@ const ExpertAnalysisTab: React.FC<ExpertAnalysisTabProps> = ({
   };
 
   return (
-    <div>
-      {result.largeFileMode?.enabled && (
+    <ExpertFileContext.Provider value={result}>
+    <div className="netlog-expert-workbench">
+      {(
         (() => {
           const status = datasetStatusDescription(dataset);
           return (
-            <Alert
-              type={status.type}
-              showIcon
-              style={{ marginBottom: 12 }}
-              message={status.message}
-              description={status.description}
-            />
+            <details className="netlog-dataset-status" data-status={dataset?.status ?? 'unavailable'}>
+              <summary>{status.message}<span>范围与限制</span></summary>
+              <p>{status.description}</p>
+            </details>
           );
         })()
       )}
-      <ExpertSegmentNav activeKey={activeKey} onChange={onSubTabChange} />
-      <ExpertEvidencePriorityGuide activeKey={activeKey} onJump={onSubTabChange} />
-      <div className="netlog-workbench-content">
+      <ExpertEvidencePriorityGuide />
+      <div className="netlog-workbench-content"
+        ref={['events', 'source-chain'].includes(activeKey) ? undefined : containerRef} tabIndex={-1}>
         {contentByKey[activeKey]}
       </div>
     </div>
+    </ExpertFileContext.Provider>
   );
 };
 

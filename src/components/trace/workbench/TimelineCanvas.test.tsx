@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import type { WorkbenchTimelineEventDto } from '../../../workbench/protocol';
 import { TimelineInteractionStore } from '../../../workbench/timelineInteractionStore';
 import TimelineCanvas from './TimelineCanvas';
+import { TIMELINE_TRACKS } from '../../../workbench/timelineTracks';
 
 const events: WorkbenchTimelineEventDto[] = [
   {
@@ -94,7 +95,108 @@ describe('TimelineCanvas', () => {
     expect(openDetail).toHaveBeenCalledWith('event-1');
     fireEvent.keyDown(canvas, { key: 'ArrowRight' });
     expect(screen.getByText(/已选择 FunctionCall/)).not.toBeNull();
+    fireEvent.keyDown(canvas, { key: 'Home' });
+    expect(screen.getByText(/已选择 RunTask/)).not.toBeNull();
+    fireEvent.keyDown(canvas, { key: 'End' });
+    expect(screen.getByText(/已选择 FunctionCall/)).not.toBeNull();
     expect(screen.getByRole('list', { name: '当前事件及邻近事件' })).not.toBeNull();
+  });
+
+  it('extends a keyboard selection from the previously selected event', () => {
+    const store = new TimelineInteractionStore({ startUs: 0, endUs: 1_000 });
+    render(
+      <TimelineCanvas
+        events={events}
+        onOpenDetail={jest.fn()}
+        onEscape={jest.fn()}
+        store={store}
+      />,
+    );
+
+    const canvas = screen.getByRole('application', { name: 'Timeline 画布' });
+    fireEvent.keyDown(canvas, { key: 'ArrowRight' });
+    fireEvent.keyDown(canvas, { key: 'ArrowRight', shiftKey: true });
+
+    expect(store.getSnapshot().selection).toEqual({
+      startUs: 100,
+      endUs: 350,
+    });
+  });
+
+  it('excludes events outside the displayed viewport without clipping them to an edge', () => {
+    const fillRect = jest.fn();
+    jest.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      clearRect: jest.fn(),
+      fillRect,
+      strokeRect: jest.fn(),
+      fillText: jest.fn(),
+      setTransform: jest.fn(),
+      beginPath: jest.fn(),
+      moveTo: jest.fn(),
+      lineTo: jest.fn(),
+      stroke: jest.fn(),
+      set fillStyle(_value: string | CanvasGradient | CanvasPattern) {},
+      set strokeStyle(_value: string | CanvasGradient | CanvasPattern) {},
+      set lineWidth(_value: number) {},
+      set font(_value: string) {},
+    } as unknown as CanvasRenderingContext2D);
+    const store = new TimelineInteractionStore({ startUs: 0, endUs: 1_000 });
+    render(
+      <TimelineCanvas
+        events={[
+          { ...events[0], id: 'before', startUs: 10, durationUs: 20 },
+          { ...events[0], id: 'crossing', startUs: 150, durationUs: 100 },
+          { ...events[1], id: 'after', startUs: 700, durationUs: 20 },
+        ]}
+        displayedViewport={{ startUs: 200, endUs: 500 }}
+        onOpenDetail={jest.fn()}
+        onEscape={jest.fn()}
+        store={store}
+      />,
+    );
+
+    expect(screen.queryByRole('button', { name: /RunTask，开始 0.01/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /FunctionCall，开始 0.70/ })).toBeNull();
+    expect(screen.getByRole('button', { name: /RunTask，开始 0.15/ })).not.toBeNull();
+    expect(fillRect).toHaveBeenCalledTimes(3);
+  });
+
+  it('states when no expanded visible track can be drawn', () => {
+    const store = new TimelineInteractionStore({ startUs: 0, endUs: 1_000 });
+    store.toggleTrack('main');
+    render(
+      <TimelineCanvas
+        events={events}
+        tracks={TIMELINE_TRACKS.filter(track => track.id === 'main')}
+        onOpenDetail={jest.fn()}
+        onEscape={jest.fn()}
+        store={store}
+      />,
+    );
+
+    expect(screen.getByText('当前没有展开且可见的时间轴轨道。')).not.toBeNull();
+    expect(screen.queryByRole('button', { name: /RunTask，开始/ })).toBeNull();
+  });
+
+  it('does not open a selected event after it leaves the displayed viewport', () => {
+    const store = new TimelineInteractionStore({ startUs: 0, endUs: 1_000 });
+    const openDetail = jest.fn();
+    store.selectEvent('event-1');
+    render(
+      <TimelineCanvas
+        events={events}
+        displayedViewport={{ startUs: 250, endUs: 500 }}
+        onOpenDetail={openDetail}
+        onEscape={jest.fn()}
+        store={store}
+      />,
+    );
+
+    const canvas = screen.getByRole('application', { name: 'Timeline 画布' });
+    expect(screen.getByText('已选择事件不在当前可见轨道或时间范围内'))
+      .not.toBeNull();
+    fireEvent.keyDown(canvas, { key: 'Enter' });
+    expect(openDetail).not.toHaveBeenCalled();
   });
 
   it('exposes track collapse and explicit zoom/pan controls', () => {

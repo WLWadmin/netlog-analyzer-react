@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Tag, Button } from 'antd';
 import {
   DashboardOutlined,
@@ -16,6 +16,10 @@ import LogPerformanceTab from './LogPerformanceTab';
 import LogParseCoveragePanel from './LogParseCoveragePanel';
 import { AnalysisDisclaimer } from '../shared/AnalysisDisclaimer';
 import ResultWorkbenchShell, { type ResultWorkbenchNavItem } from '../shared/ResultWorkbenchShell';
+import FileReliabilitySummary from '../shared/FileReliabilitySummary';
+import { useNavigation } from '../../contexts/NavigationContext';
+import { useFileViewPosition, useFileViewState } from '../../contexts/useFileViewState';
+import { bindFileIdentity, getFileIdentity, sameFileIdentity } from '../../contexts/fileIdentity';
 import './logResultPage.css';
 
 interface LogResultPageProps {
@@ -30,7 +34,22 @@ const LogResultPage: React.FC<LogResultPageProps> = ({ result, activeTab: extern
   const [internalActiveTab, setInternalActiveTab] = useState('overview');
   const validTabs = ['overview', 'flows', 'performance', 'raw'];
   const activeTab = externalActiveTab && validTabs.includes(externalActiveTab) ? externalActiveTab : internalActiveTab;
-  const [filterErrorOnly, setFilterErrorOnly] = useState(false);
+  const [filterErrorOnly, setFilterErrorOnly] = useFileViewState(result, 'log-page', 'errorOnly', false);
+  const [visitedTabs, setVisitedTabs] = useState<string[]>([activeTab]);
+  const activePageRef = useRef<HTMLDivElement>(null);
+  // Position and disclosures share the same WP03 destination snapshot.
+  useFileViewPosition(result, `log-${activeTab}`, activePageRef);
+  const { navigateTo, intent, consumeIntent } = useNavigation();
+  const identity = getFileIdentity(result);
+  bindFileIdentity(result.entries, identity);
+  useEffect(() => {
+    setVisitedTabs(previous => previous.includes(activeTab) ? previous : [...previous, activeTab]);
+  }, [activeTab]);
+  useEffect(() => {
+    if (intent?.fileType === 'log' && intent.tab === activeTab
+      && (!intent.targetFile || sameFileIdentity(intent.targetFile, identity))
+      && (intent.restoring || !intent.scrollTo)) consumeIntent(intent.id);
+  }, [intent, activeTab, identity, consumeIntent]);
 
   const {
     insight,
@@ -44,6 +63,15 @@ const LogResultPage: React.FC<LogResultPageProps> = ({ result, activeTab: extern
   const handleTabChange = (key: string) => {
     setInternalActiveTab(key);
     onTabChange?.(key);
+  };
+  const openFlows = (groupId?: string) => {
+    navigateTo({ fileType: 'log', targetFile: identity, tab: 'flows',
+      scrollTo: groupId ? { type: 'group', id: groupId } : undefined });
+    handleTabChange('flows');
+  };
+  const locateEntry = (entryId: string) => {
+    navigateTo({ fileType: 'log', targetFile: identity, tab: 'raw', scrollTo: { type: 'log', id: entryId } });
+    handleTabChange('raw');
   };
 
   const tabItems = [
@@ -63,7 +91,7 @@ const LogResultPage: React.FC<LogResultPageProps> = ({ result, activeTab: extern
             stats={stats}
             onFilterError={() => {
               setFilterErrorOnly(true);
-              handleTabChange('flows');
+              openFlows();
             }}
           />
           <LogStatsCharts stats={stats} />
@@ -71,12 +99,13 @@ const LogResultPage: React.FC<LogResultPageProps> = ({ result, activeTab: extern
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
               <Tag color="blue" style={{ fontSize: 11, marginBottom: 0 }}>Top {TOP_PREVIEW_COUNT} 预览</Tag>
               {groups.length > TOP_PREVIEW_COUNT && (
-                <Button size="small" type="link" onClick={() => handleTabChange('flows')} style={{ padding: 0 }}>
+                <Button size="small" type="link" onClick={() => openFlows()} style={{ padding: 0 }}>
                   查看全部 {groups.length} 条
                 </Button>
               )}
             </div>
-            <LogFlowGroups groups={groups.slice(0, TOP_PREVIEW_COUNT)} allEntries={entries} />
+            <LogFlowGroups groups={groups.slice(0, TOP_PREVIEW_COUNT)} allEntries={entries}
+              view="log-overview-flows" onOpenGroup={openFlows} onLocateEntry={locateEntry} />
           </div>
         </div>
       ),
@@ -104,7 +133,8 @@ const LogResultPage: React.FC<LogResultPageProps> = ({ result, activeTab: extern
               {filterErrorOnly ? '显示全部' : '仅显示失败'}
             </button>
           </div>
-          <LogFlowGroups groups={groups} allEntries={entries} filterErrorOnly={filterErrorOnly} />
+          <LogFlowGroups groups={groups} allEntries={entries} filterErrorOnly={filterErrorOnly}
+            active={activeTab === 'flows'} onOpenGroup={openFlows} onLocateEntry={locateEntry} />
         </div>
       ),
     },
@@ -116,7 +146,10 @@ const LogResultPage: React.FC<LogResultPageProps> = ({ result, activeTab: extern
           日志统计
         </span>
       ),
-      children: <LogPerformanceTab result={result} />,
+      children: <LogPerformanceTab result={result} onOpenEntry={entryId => {
+        const group = groups.find(item => item.entries.some(entry => entry.id === entryId));
+        if (group) openFlows(group.id);
+      }} />,
     },
     {
       key: 'raw',
@@ -129,12 +162,11 @@ const LogResultPage: React.FC<LogResultPageProps> = ({ result, activeTab: extern
       children: (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <LogParseCoveragePanel result={result} />
-          <LogRawList entries={entries} />
+          <LogRawList entries={entries} active={activeTab === 'raw'} />
         </div>
       ),
     },
   ];
-  const activeContent = tabItems.find(item => item.key === activeTab)?.children ?? tabItems[0].children;
   const navItems: ResultWorkbenchNavItem[] = [
     { key: 'overview', label: '日志概览', icon: <DashboardOutlined />, group: '分析' },
     { key: 'flows', label: '操作流程', icon: <BranchesOutlined />, group: '分析', count: groups.length },
@@ -150,12 +182,23 @@ const LogResultPage: React.FC<LogResultPageProps> = ({ result, activeTab: extern
       activeKey={activeTab}
       items={navItems}
       onChange={handleTabChange}
+      reliabilitySummary={<FileReliabilitySummary facts={{
+        originalRecords: { state: 'exact', value: totalNonEmptyLines }, reliableRecords: parsedLines,
+        quarantinedRecords: 0, excludedRecords: { state: 'exact', value: result.skippedLines },
+        scanComplete: true, diagnosticFieldsInvalid: false,
+      }} />}
     >
-      <div className="log-result-page">
+      <div className="log-result-page" key={`${identity.fileKey}:${identity.fileRevision}`}>
+        {activeTab === 'overview' && <AnalysisDisclaimer variant="log" />}
         <div className="log-result-content">
-          {activeContent}
+          {/* Retain visited controls and incremental lists during evidence visits. */}
+          {tabItems.map(item => (
+            <div key={item.key} data-log-page={item.key} hidden={activeTab !== item.key}
+              ref={activeTab === item.key ? activePageRef : undefined}>
+              {(activeTab === item.key || visitedTabs.includes(item.key)) && item.children}
+            </div>
+          ))}
         </div>
-        <AnalysisDisclaimer variant="log" />
       </div>
     </ResultWorkbenchShell>
   );

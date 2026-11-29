@@ -109,11 +109,11 @@ const NetlogMetricExplainPanel: React.FC<NetlogMetricExplainPanelProps> = ({ res
         />
         <MetricExplainItem
           title="代理 / VPN"
-          value={hasProxy ? '检测到' : '未识别'}
+          value={hasProxy ? '有配置或线索' : '未识别'}
           detail={hasProxy
-            ? `代理模式：${result.proxyInfo.proxyType || '未知'}。建议先做代理/直连对比。`
+            ? `代理模式：${result.proxyInfo.proxyType || '未知'}。查看结论中的关联请求，核对代理选择和终态错误。`
             : '未识别到明显代理配置。'}
-          tone={hasProxy ? 'warning' : 'success'}
+          tone="info"
         />
         <MetricExplainItem
           title="错误集中度"

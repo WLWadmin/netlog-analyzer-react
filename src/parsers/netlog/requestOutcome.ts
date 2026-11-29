@@ -1,4 +1,5 @@
 import type { ParsedEvent, URLRequest } from './parser';
+import { isRequestFailureNetError, readRequestNetError } from './requestNetError';
 
 export interface RequestOutcomeEvidence {
   state: 'failed' | 'succeeded' | 'cancelled' | 'incomplete' | 'unknown';
@@ -16,13 +17,10 @@ export function collectRequestOutcome(
 ): RequestOutcomeEvidence {
   const outcome = previous ?? { state: 'incomplete', directErrorCount: 0 };
   if (event.source.typeName !== 'URL_REQUEST') return outcome;
-  const raw = event.params.net_error;
-  const code = typeof raw === 'number' ? raw
-    : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : undefined;
-  const finiteCode = code !== undefined && Number.isInteger(code) ? code : undefined;
+  const finiteCode = readRequestNetError(event.params.net_error);
   // These are control-flow results, not request failures. Protocol-specific
   // error_code fields are deliberately excluded from Chromium NetError facts.
-  if (finiteCode !== undefined && finiteCode < 0 && ![-1, -173, -406].includes(finiteCode)) {
+  if (finiteCode !== undefined && isRequestFailureNetError(finiteCode)) {
     outcome.directErrorCount += 1;
     outcome.firstErrorEventId ??= eventId;
   }
@@ -35,7 +33,7 @@ export function collectRequestOutcome(
     outcome.terminalCode = finiteCode;
     outcome.state = finiteCode === 0 ? 'succeeded'
       : finiteCode === -3 ? 'cancelled'
-      : finiteCode !== undefined && finiteCode < 0 && ![-1, -173, -406].includes(finiteCode)
+      : finiteCode !== undefined && isRequestFailureNetError(finiteCode)
         ? 'failed' : 'unknown';
   }
   return outcome;
@@ -56,6 +54,7 @@ export function describeRequestOutcome(request: URLRequest): { label: string; ex
     case 'incomplete':
       return { label: '未见结束', explanation: '采集范围内未发现明确的请求生命周期结束事件；不能由响应头或连接 END 推断成功，也不能证明请求在采集后仍未完成。' };
     default:
-      return { label: '结果未知', explanation: '缺少带明确结果的请求结束证据。已有错误或 HTTP 响应可作线索，但不足以确认最终结果。' };
+      return { label: '结果未知', explanation: request.evidenceLimitations?.join(' ')
+        || '缺少带明确结果的请求结束证据。已有错误或 HTTP 响应可作线索，但不足以确认最终结果。' };
   }
 }

@@ -10,6 +10,87 @@ import { TimelineInteractionStore } from '../../../workbench/timelineInteraction
 import ExpertAnalysisDrawer from './ExpertAnalysisDrawer';
 
 describe('ExpertAnalysisDrawer', () => {
+  it('supports roving tab focus and explains a missing analysis result', async () => {
+    const store = new TimelineInteractionStore({ startUs: 0, endUs: 100 });
+    const snapshot = {
+      status: 'ready' as const,
+      queryErrors: {},
+      discardedResponseCount: 0,
+    };
+    const client = {
+      subscribe: () => () => undefined,
+      getSnapshot: () => snapshot,
+      queryFlameChart: jest.fn().mockResolvedValue(undefined),
+      queryCallTree: jest.fn().mockResolvedValue(undefined),
+      queryBottomUp: jest.fn().mockResolvedValue(undefined),
+      queryEventLog: jest.fn().mockResolvedValue(undefined),
+      querySearch: jest.fn().mockResolvedValue(undefined),
+      clearSearch: jest.fn(),
+    } as unknown as TraceWorkbenchClient;
+    render(
+      <ExpertAnalysisDrawer
+        client={client}
+        store={store}
+        onOpenEvent={jest.fn()}
+        onEscape={jest.fn()}
+      />,
+    );
+
+    const summary = screen.getByRole('tab', { name: '摘要' });
+    const flame = screen.getByRole('tab', { name: 'Flame Chart' });
+    expect(summary).toHaveAttribute('tabindex', '0');
+    expect(flame).toHaveAttribute('tabindex', '-1');
+
+    summary.focus();
+    fireEvent.keyDown(summary, { key: 'ArrowRight' });
+    expect(flame).toHaveFocus();
+    expect(flame).toHaveAttribute('aria-selected', 'true');
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('当前范围未返回'));
+  });
+
+  it('does not render an empty or stale-range analysis result as current data', async () => {
+    const store = new TimelineInteractionStore({ startUs: 0, endUs: 100 });
+    const snapshot = {
+      status: 'ready' as const,
+      queryErrors: {},
+      discardedResponseCount: 0,
+      flameChart: {
+        type: 'flame-chart-result' as const,
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        requestId: 'old-flame',
+        sessionId: 'session',
+        sessionRevision: 1,
+        range: { startUs: 20, endUs: 30 },
+        capability: 'available' as const,
+        limitations: [],
+        frames: [],
+        truncation: { truncated: false, returnedCount: 0, totalMatched: 0 },
+      },
+    };
+    const client = {
+      subscribe: () => () => undefined,
+      getSnapshot: () => snapshot,
+      queryFlameChart: jest.fn().mockResolvedValue(undefined),
+      queryCallTree: jest.fn().mockResolvedValue(undefined),
+      queryBottomUp: jest.fn().mockResolvedValue(undefined),
+      queryEventLog: jest.fn().mockResolvedValue(undefined),
+      querySearch: jest.fn().mockResolvedValue(undefined),
+      clearSearch: jest.fn(),
+    } as unknown as TraceWorkbenchClient;
+    render(
+      <ExpertAnalysisDrawer
+        client={client}
+        store={store}
+        onOpenEvent={jest.fn()}
+        onEscape={jest.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Flame Chart' }));
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('当前范围未返回'));
+    expect(screen.queryByRole('application', { name: /Flame Chart/ })).not.toBeInTheDocument();
+  });
+
   it('navigates bounded search results without rewriting the brush', () => {
     const store = new TimelineInteractionStore({ startUs: 0, endUs: 100 });
     store.setSelection({ startUs: 10, endUs: 20 });

@@ -1,13 +1,19 @@
 import React from 'react';
 import '@testing-library/jest-dom';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { DiagnosisCoverage, FinalDiagnosisSummary, DiagnosticCard } from '../../diagnosis/shared';
 import { buildFinalDiagnosisSummary } from '../../diagnosis/shared/finalSummaryBuilder';
 import DiagnosisCoveragePanel from './DiagnosisCoveragePanel';
 import IncidentEpisodeList from './IncidentEpisodeList';
 import FinalDiagnosisPanel from './FinalDiagnosisPanel';
+import { parseHar } from '../../harParser';
+import { diagnoseHar } from '../../harDiagnosis';
+import { buildHarDiagnosisSummary } from '../../diagnosis/shared/fromHar';
+import { NavigationProvider } from '../../contexts/NavigationContext';
 
 jest.mock('antd', () => {
+  const Input = (props: React.InputHTMLAttributes<HTMLInputElement>) => <input {...props} />;
+  Input.TextArea = ({ autoSize, ...props }: React.TextareaHTMLAttributes<HTMLTextAreaElement> & { autoSize?: unknown }) => <textarea {...props} />;
   const Collapse = ({ items, children }: { items?: Array<{ key: string; label: React.ReactNode; children: React.ReactNode }>; children?: React.ReactNode }) => (
     <section>
       {items?.map(item => <div key={item.key}><h4>{item.label}</h4></div>)}
@@ -20,9 +26,15 @@ jest.mock('antd', () => {
     Progress: ({ percent, format }: { percent: number; format?: () => React.ReactNode }) => <div>{format ? format() : `${percent}%`}</div>,
     Tag: ({ children }: { children?: React.ReactNode }) => <span>{children}</span>,
     Button: ({ children, onClick, disabled }: { children?: React.ReactNode; onClick?: () => void; disabled?: boolean }) => <button disabled={disabled} onClick={onClick}>{children}</button>,
-    Alert: ({ message, description }: { message?: React.ReactNode; description?: React.ReactNode }) => <div>{message}{description}</div>,
+    Alert: ({ message, title, description }: { message?: React.ReactNode; title?: React.ReactNode; description?: React.ReactNode }) => <div>{title || message}{description}</div>,
+    Input,
+    Radio: jest.requireActual('antd').Radio,
     Collapse,
-    Modal: ({ children, footer }: { children: React.ReactNode; footer: React.ReactNode }) => <div role="dialog">{children}{footer}</div>,
+    Modal: ({ children, footer, open = true, title, onCancel }: {
+      children: React.ReactNode; footer: React.ReactNode; open?: boolean; title?: string; onCancel?: () => void;
+    }) => open ? <div role="dialog" aria-label={title} onKeyDown={event => {
+      if (event.key === 'Escape') onCancel?.();
+    }}>{children}{footer}</div> : null,
     Checkbox: ({ children, checked, onChange }: { children: React.ReactNode; checked: boolean; onChange: React.ChangeEventHandler<HTMLInputElement> }) =>
       <label><input type="checkbox" checked={checked} onChange={onChange} />{children}</label>,
     message: { warning: jest.fn(), success: jest.fn(), error: jest.fn(), info: jest.fn() },
@@ -84,6 +96,132 @@ function finalSummary(): FinalDiagnosisSummary {
     }],
   };
 }
+
+describe('NetLog overview terminal paths', () => {
+  const cases = [
+    { category: 'dns', check: 'DNS 解析测试', ping: false, http: false,
+      output: 'Name: api.example.test\nAddress: 192.0.2.2', next: 'TCP 443 端口连通性测试' },
+    { category: 'connect', check: 'Ping 连通性测试', ping: true, http: false,
+      output: '4 packets transmitted, 4 received, 0% packet loss', next: 'DNS 解析测试' },
+    { category: 'server', check: 'HTTP 请求测试', ping: false, http: true,
+      output: 'HTTP 403 | Time: 1s | DNS: 0.1s | Connect: 0.2s | TLS: 0.3s | TTFB: 0.8s', next: 'DNS 解析测试' },
+  ] as const;
+  function checkPingReadingHelp() {
+    expect(screen.getByText(/此检查目前只提供命令与阅读提示/)).toBeVisible();
+    expect(screen.queryByLabelText('粘贴命令输出')).not.toBeInTheDocument();
+  }
+
+  const checkNextView = {
+    dns() {
+      expect(screen.getByText('succeeded')).toBeVisible();
+    },
+    server() {
+      expect(screen.getByLabelText('粘贴命令输出')).toHaveValue('');
+      expect(screen.getByRole('button', { name: '解释并记录结果' })).toBeDisabled();
+    },
+  };
+
+  function checkCommandObservation({ category, http, output, next }: {
+    category: 'dns' | 'server'; http: boolean; output: string; next: string;
+  }) {
+    const command = (screen.getByLabelText('待执行命令') as HTMLTextAreaElement).value;
+    expect(screen.getByLabelText('粘贴命令输出')).toBeVisible();
+    fireEvent.change(screen.getByLabelText('粘贴命令输出'), { target: { value: output } });
+    fireEvent.click(screen.getByLabelText('确认输出来自上方当前操作系统、目标和命令的一次执行'));
+    fireEvent.click(screen.getByRole('button', { name: '解释并记录结果' }));
+    expect(screen.getByLabelText('待执行命令')).toHaveValue(command);
+    expect(screen.getByLabelText('当前终端观察')).toHaveTextContent('api.example.test · Linux');
+    expect(screen.getByLabelText('当前终端观察').textContent?.includes('4xx')).toBe(http);
+    expect(screen.getByLabelText('当前终端观察')).toHaveTextContent(category === 'dns'
+      ? '网页能否访问还要看后续连接和响应' : '不等于浏览器路径、页面恢复或根因');
+    fireEvent.click(screen.getByRole('button', { name: category === 'dns' ? '检查网页连接' : `继续检查：${next}` }));
+    expect(screen.queryByLabelText('当前终端观察')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('终端检查记录')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /此前检查记录/ }));
+    expect(screen.getByLabelText('终端检查记录')).toHaveTextContent(command);
+    expect(screen.getByLabelText('终端检查记录')).toHaveTextContent('api.example.test · Linux');
+    fireEvent.keyDown(screen.getByRole('dialog', { name: '此前检查记录' }), { key: 'Escape' });
+    checkNextView[category]();
+    expect(screen.getByRole('button', { name: '暂停引导' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: '暂停引导' }));
+    expect(screen.getByRole('button', { name: /复制命令/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '恢复引导' })).toBeInTheDocument();
+  }
+
+  it.each(cases.flatMap(item => [false, true].map(missing => ({ ...item, missing }))))(
+    'starts at overview for $check (missing=$missing) and copies three platform commands',
+    async ({ category, check, ping, http, output, next, missing }) => {
+      const summary = buildFinalDiagnosisSummary({
+        cards: [{
+          id: 'terminal-evidence', source: 'netlog', category, severity: 'critical', confidence: 'high',
+          title: '请求需要复核', conclusion: '浏览器请求异常，需要终端观察',
+          scope: { type: 'single-domain', summary: '一个请求', affectedRequestCount: 1, affectedDomainCount: 1 },
+          evidence: [{ label: '原证据', value: '需要复核', source: 'netlog', requestIds: [42], sourceIds: [142], eventIds: ['8'] }],
+          relatedRequestIds: [42], relatedSourceIds: [142], actions: [],
+        }],
+        overallSeverity: 'critical', quality: { source: 'netlog', isDiagnosable: true, issues: [] },
+      }, 'netlog');
+      const previous = navigator.clipboard;
+      const writeText = jest.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+      try {
+        render(<NavigationProvider><FinalDiagnosisPanel finalSummary={summary} netlogWorkbench
+          netlogRequests={missing ? [] : [{ id: 42, url: 'https://api.example.test/private?FAKE_KEY=FAKE_VALUE',
+            method: 'GET', startTime: 1, timeline: {}, events: [] }]}
+          onOpenHarRequests={() => undefined} onOpenNetlogEvidence={() => undefined} /></NavigationProvider>);
+        const guide = screen.getByLabelText('人工命令验证');
+        expect(within(guide).getByRole('heading', { name: '终端命令引导' })).toBeVisible();
+        expect(within(guide).getByRole('button', { name: check })).toBeVisible();
+        expect(screen.getByRole('button', { name: '原事件 8' })).toBeInTheDocument();
+        // This assertion checks placement before the disclosure controls.
+        // eslint-disable-next-line testing-library/no-node-access
+        expect(guide.previousElementSibling).toBeNull();
+        expect(Boolean(screen.queryByLabelText('待执行命令'))).toBe(!missing);
+        // eslint-disable-next-line testing-library/no-node-access -- Compare autofocus across both target states.
+        expect(document.activeElement === screen.getByLabelText('验证目标域名')).toBe(missing);
+        fireEvent.click(within(guide).getByRole('button', { name: check }));
+        if (missing) fireEvent.change(screen.getByLabelText('验证目标域名'), { target: { value: 'api.example.test' } });
+        for (const os of ['Windows', 'macOS', 'Linux']) {
+          fireEvent.click(screen.getByRole('radio', { name: os }));
+          const expected = http
+            ? `${os === 'Windows' ? 'curl.exe' : 'curl'} --head --silent --show-error --connect-timeout 5 --max-time 15 -o ${os === 'Windows' ? 'NUL' : '/dev/null'} -w "HTTP %{http_code} | Time: %{time_total}s | DNS: %{time_namelookup}s | Connect: %{time_connect}s | TLS: %{time_appconnect}s | TTFB: %{time_starttransfer}s" https://api.example.test/`
+            : ping ? `ping ${os === 'Windows' ? '-n' : '-c'} 4 api.example.test` : 'nslookup api.example.test';
+          expect(screen.getByLabelText('待执行命令')).toHaveValue(expected);
+          expect(guide).not.toHaveTextContent('OpenSSL');
+          fireEvent.click(within(guide).getByRole('button', { name: /复制命令|命令已复制/ }));
+          await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(expected));
+        }
+        if (ping) {
+          checkPingReadingHelp();
+          return;
+        }
+        checkCommandObservation({ category, http, output, next });
+      } finally { Object.defineProperty(navigator, 'clipboard', { configurable: true, value: previous }); }
+    });
+});
+
+it('prioritizes browser collection when the final evidence model is insufficient', () => {
+  const summary = finalSummary();
+  summary.status = 'insufficient-data';
+  render(<FinalDiagnosisPanel finalSummary={summary} hideReferenceConclusions />);
+  expect(screen.getByText('优先补充完整采集')).toBeInTheDocument();
+  expect(screen.getByLabelText('待执行命令')).toHaveValue('ipconfig /all');
+  expect(screen.queryByText('nslookup <目标域名>', { selector: 'code' })).not.toBeInTheDocument();
+});
+
+it('uses the primary conclusion request host instead of the first request in a multi-domain HAR', () => {
+  const har = parseHar({ log: { entries: [
+    { request: { url: 'https://unrelated.example.test/' }, response: { status: 200 }, time: 20,
+      timings: { blocked: 0, dns: 0, connect: 0, ssl: 0, send: 0, wait: 20, receive: 0 } },
+    { request: { url: 'https://failed.example.test/private?FAKE_KEY=FAKE_VALUE' }, response: { status: 0 },
+      _netError: 'ERR_CONNECTION_RESET', time: 200,
+      timings: { blocked: 0, dns: 0, connect: 0, ssl: 0, send: 0, wait: 200, receive: 0 } },
+  ] } });
+  const summary = buildFinalDiagnosisSummary(buildHarDiagnosisSummary(har, diagnoseHar(har)), 'har');
+  expect(summary.headline[0].category).toBe('connect');
+  render(<FinalDiagnosisPanel finalSummary={summary} harRequests={har.entries} hideReferenceConclusions />);
+  expect(screen.getByLabelText('待执行命令')).toHaveValue('nslookup failed.example.test');
+});
 
 it('shows and copies lower-bound request counts for primary and secondary incidents', async () => {
   const summary = finalSummary();
@@ -160,8 +298,8 @@ describe('Diagnosis first screen components', () => {
   it('renders object-level diagnosis coverage', () => {
     render(<DiagnosisCoveragePanel coverage={coverage} />);
 
-    expect(screen.getByText('覆盖率')).toBeInTheDocument();
-    expect(screen.getByText(/已解释/)).toBeInTheDocument();
+    expect(screen.getByText('已确认异常对象的解释覆盖率')).toBeInTheDocument();
+    expect(screen.getByText(/已解释：/)).toBeInTheDocument();
   });
 
   it('renders primary episode and evidence navigation buttons', () => {
@@ -213,6 +351,8 @@ describe('Diagnosis first screen components', () => {
       expect((fallback as HTMLTextAreaElement).value).toContain('example.test');
       fireEvent.click(screen.getByRole('button', { name: '导出交接摘要' }));
       expect(screen.queryByRole('checkbox')).toBeNull();
+      expect(screen.getByText('TXT')).toBeInTheDocument();
+      expect(screen.getByText('当前诊断结果：IT / 客服交接摘要')).toBeInTheDocument();
       const expertPreview = screen.getByRole('textbox', { name: '导出内容' }) as HTMLTextAreaElement;
       expect(expertPreview.value).toContain('example.test');
       expect(expertPreview.value).not.toContain('FAKE_TOKEN_VALUE');
@@ -259,7 +399,7 @@ describe('Diagnosis first screen components', () => {
     expect(screen.getByText('网络问题处理')).toBeInTheDocument();
     expect(screen.getByText('发生了什么')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'DNS 解析失败' })).toBeInTheDocument();
-    expect(screen.getByText('问题域名无法完成 DNS 解析。')).toBeInTheDocument();
+    expect(screen.getByText('问题域名无法完成 DNS 解析。', { selector: 'p' })).toBeInTheDocument();
     expect(screen.getByText('影响范围：影响 2 个请求。')).toBeInTheDocument();
     expect(screen.getByText('为什么这样判断')).toBeInTheDocument();
     expect(screen.getByText('支持证据')).toBeInTheDocument();
@@ -386,7 +526,7 @@ describe('Diagnosis first screen components', () => {
 
     render(<FinalDiagnosisPanel finalSummary={summary} hideReferenceConclusions />);
 
-    expect(screen.getByText('服务端返回 500。')).toBeInTheDocument();
+    expect(screen.getByText('服务端返回 500。', { selector: 'p' })).toBeInTheDocument();
     expect(screen.getByText('用户侧暂时不用再改设置')).toBeInTheDocument();
     expect(screen.getByText(/后端：/)).toBeInTheDocument();
     expect(screen.queryByText('先做这一件事')).not.toBeInTheDocument();

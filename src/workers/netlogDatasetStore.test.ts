@@ -1,6 +1,34 @@
 import { createNetlogDatasetStore } from './netlogDatasetStore';
 
 describe('createNetlogDatasetStore', () => {
+  it('defers only the leased target, rejects new borrowers and returns a lease idempotently', () => {
+    const store = createNetlogDatasetStore();
+    const a = store.importFile(new File(['{"events":[]}'], 'a.json'));
+    const b = store.importFile(new File(['{"events":[]}'], 'b.json'));
+    const originalA = store.get(a.analysisId);
+    const returnA = store.borrow(a.analysisId, 'A-query');
+    const returnB = store.borrow(b.analysisId, 'B-query');
+    expect(returnA).toBeDefined();
+    expect(returnB).toBeDefined();
+    expect(store.borrow(a.analysisId, 'A-query')).toBeUndefined();
+    expect(store.release(b.analysisId)).toBe(false);
+    expect(store.isReleaseRequested(b.analysisId)).toBe(true);
+    expect(store.borrow(b.analysisId, 'new-query')).toBeUndefined();
+    expect(store.get(b.analysisId)).toBeUndefined();
+    expect(store.get(a.analysisId)).toBe(originalA);
+    expect(store.activeLeaseCount(a.analysisId)).toBe(1);
+    returnB?.();
+    returnB?.();
+    expect(store.activeLeaseCount(b.analysisId)).toBe(0);
+    expect(store.isReleaseRequested(b.analysisId)).toBe(false);
+    expect(store.release(b.analysisId)).toBe(false);
+    expect(store.size()).toBe(1);
+    expect(store.get(a.analysisId)).toBe(originalA);
+    returnA?.();
+    expect(store.activeLeaseCount(a.analysisId)).toBe(0);
+    expect(store.release(a.analysisId)).toBe(true);
+    expect(store.borrow(a.analysisId, 'old-cursor')).toBeUndefined();
+  });
   it('导入文件后返回 analysisId 并可按 ID 取回', () => {
     const store = createNetlogDatasetStore();
     const file = new File(['{"events":[]}'], 'large-netlog.json', { type: 'application/json' });
@@ -68,7 +96,8 @@ describe('createNetlogDatasetStore', () => {
     const store = createNetlogDatasetStore();
     const file = new File(['{"events":[]}'], 'parity-netlog.json', { type: 'application/json' });
     const timelineState = {
-      timeRange: { start: 0, end: 0, duration: 0 },
+      timeCoverage: { timedEventCount: 0, untimedEventCount: 0 },
+      timeRange: { start: 0, end: 0, duration: 0, available: false },
       bucketSizeMs: 1,
       buckets: [],
       topEventTypes: [],

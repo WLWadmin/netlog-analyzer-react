@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useLayoutEffect, useRef } from 'react';
 import { Card, Input, Select, Tag, DatePicker, Button, message } from 'antd';
 import type { Dayjs } from 'dayjs';
 import dayjs from 'dayjs';
@@ -20,20 +20,64 @@ import { buildLogEntriesJson, buildLogEntriesText } from './exportLogEntries';
 import { useExportPreview } from '../shared/useExportPreview';
 import Toolbar from '../shared/Toolbar';
 import TruncatedText from '../shared/TruncatedText';
+import { useNavigation } from '../../contexts/NavigationContext';
+import { useFileViewState } from '../../contexts/useFileViewState';
+import { getFileIdentity, sameFileIdentity } from '../../contexts/fileIdentity';
 
 interface LogRawListProps {
   entries: LogEntry[];
+  active?: boolean;
 }
 
-const LogRawList: React.FC<LogRawListProps> = ({ entries }) => {
+const LogRawList: React.FC<LogRawListProps> = ({ entries, active = true }) => {
   const [searchText, setSearchText] = useState('');
   const [debouncedSearchText, setDebouncedSearchText] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'success' | 'error'>('all');
   const [domainFilter, setDomainFilter] = useState<string>('all');
   const [levelFilter, setLevelFilter] = useState<string>('all');
   const [timeRange, setTimeRange] = useState<[Dayjs | null, Dayjs | null] | null>(null);
-  const [expandedEntry, setExpandedEntry] = useState<string | null>(null);
+  const [expandedEntry, setExpandedEntry] = useFileViewState<string | null>(entries, 'log-raw', 'expandedEntry', null);
+  const [pinnedEntryId, setPinnedEntryId] = useFileViewState<string | null>(entries, 'log-raw', 'pinnedEntryId', null);
+  const [navigationError, setNavigationError] = useState('');
+  const { intent, consumeIntent } = useNavigation();
+  const rootRef = useRef<HTMLDivElement>(null);
   const [contextEntryId, setContextEntryId] = useState<string | null>(null);
+
+  useLayoutEffect(() => {
+    setSearchText('');
+    setDebouncedSearchText('');
+    setStatusFilter('all');
+    setDomainFilter('all');
+    setLevelFilter('all');
+    setTimeRange(null);
+    setContextEntryId(null);
+  }, [entries]);
+  useLayoutEffect(() => {
+    if (!active || intent?.fileType !== 'log' || intent.tab !== 'raw' || intent.restoring
+      || intent.scrollTo?.type !== 'log'
+      || (intent.targetFile && !sameFileIdentity(intent.targetFile, getFileIdentity(entries)))) return;
+    const id = String(intent.scrollTo.id);
+    if (!entries.some(entry => entry.id === id)) {
+      setNavigationError('当前文件未找到对应原日志，请返回原位置重新定位。');
+      consumeIntent(intent.id);
+      return;
+    }
+    setNavigationError('');
+    setPinnedEntryId(id);
+    setExpandedEntry(id);
+  }, [active, intent, entries, consumeIntent, setPinnedEntryId, setExpandedEntry]);
+  useEffect(() => {
+    if (!active || !pinnedEntryId || intent?.fileType !== 'log' || intent.tab !== 'raw'
+      || intent.restoring || intent.scrollTo?.type !== 'log' || intent.scrollTo.id !== pinnedEntryId
+      || (intent.targetFile && !sameFileIdentity(intent.targetFile, getFileIdentity(entries)))) return;
+    const target = Array.from(rootRef.current?.querySelectorAll<HTMLElement>('[data-log-entry-id]') ?? [])
+      .find(node => node.dataset.logEntryId === pinnedEntryId);
+    if (target) {
+      target.scrollIntoView({ block: 'nearest' });
+      target.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true });
+      consumeIntent(intent.id);
+    }
+  }, [active, pinnedEntryId, intent, entries, consumeIntent]);
 
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedSearchText(searchText), SEARCH_DEBOUNCE_MS);
@@ -106,6 +150,8 @@ const LogRawList: React.FC<LogRawListProps> = ({ entries }) => {
       text: format === 'json'
         ? buildLogEntriesJson(filteredEntries, generatedAt)
         : buildLogEntriesText(filteredEntries),
+      formatLabel: format === 'json' ? 'JSON' : 'TXT',
+      scopeLabel: `当前筛选结果：${filteredEntries.length} 条 Go 日志`,
     });
   };
 
@@ -122,6 +168,12 @@ const LogRawList: React.FC<LogRawListProps> = ({ entries }) => {
       timeRange?.[1]?.valueOf(),
     ],
   });
+  const pinnedEntry = entries.find(entry => entry.id === pinnedEntryId);
+  // Navigation adds one original row without changing the filtered export scope
+  // or the parser's timestamp order, even when many rows have identical text.
+  const listedEntries = pinnedEntry
+    ? [pinnedEntry, ...visibleEntries.filter(entry => entry.id !== pinnedEntry.id)]
+    : visibleEntries;
 
   return (
     <Card
@@ -159,9 +211,17 @@ const LogRawList: React.FC<LogRawListProps> = ({ entries }) => {
       }
     >
       {exportPreview}
+      {navigationError && <p role="alert">{navigationError}</p>}
+      {pinnedEntry && (
+        <p className="log-evidence-association" role="status">
+          已定位 {pinnedEntry.id}{pinnedEntry.lineNumber ? ` · 第 ${pinnedEntry.lineNumber} 行` : ''}；
+          定位行独立展示，导出仍使用当前筛选结果。
+        </p>
+      )}
       {/* 筛选栏 */}
       <Toolbar style={{ marginBottom: 16 }}>
         <Input
+          aria-label="搜索 Go 原始日志"
           placeholder="搜索 URL、方法、状态码、域名、路径、Worker、Headers、Body..."
           prefix={<SearchOutlined />}
           value={searchText}
@@ -170,6 +230,7 @@ const LogRawList: React.FC<LogRawListProps> = ({ entries }) => {
           allowClear
         />
         <Select
+          aria-label="按请求状态筛选 Go 日志"
           value={statusFilter}
           onChange={setStatusFilter}
           style={{ width: 120 }}
@@ -180,6 +241,7 @@ const LogRawList: React.FC<LogRawListProps> = ({ entries }) => {
           ]}
         />
         <Select
+          aria-label="按域名筛选 Go 日志"
           value={domainFilter}
           onChange={setDomainFilter}
           style={{ width: 180 }}
@@ -189,6 +251,7 @@ const LogRawList: React.FC<LogRawListProps> = ({ entries }) => {
           }))}
         />
         <Select
+          aria-label="按日志级别筛选 Go 日志"
           value={levelFilter}
           onChange={setLevelFilter}
           style={{ width: 130 }}
@@ -198,6 +261,7 @@ const LogRawList: React.FC<LogRawListProps> = ({ entries }) => {
           }))}
         />
         <DatePicker.RangePicker
+          aria-label="按时间范围筛选 Go 日志"
           showTime={{ format: 'HH:mm' }}
           format="MM-DD HH:mm"
           value={timeRange}
@@ -217,14 +281,16 @@ const LogRawList: React.FC<LogRawListProps> = ({ entries }) => {
       </Toolbar>
 
       {/* 日志列表 */}
-      <div className="log-raw-entries" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        {visibleEntries.map(entry => {
+      <div ref={rootRef} className="log-raw-entries" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        {listedEntries.map(entry => {
           const isExpanded = expandedEntry === entry.id;
           const isError = entry.status === 'Error';
           const statusCodeColor = entry.statusCode === undefined ? 'default' : entry.statusCode >= 400 ? 'error' : entry.statusCode >= 300 ? 'processing' : 'success';
           return (
             <div
               key={entry.id}
+              data-log-entry-id={entry.id}
+              data-focused={entry.id === pinnedEntryId}
               style={{
                 border: `1px solid ${isError ? 'rgba(255, 77, 79, 0.15)' : 'var(--border-color)'}`,
                 borderRadius: 8,
@@ -233,14 +299,24 @@ const LogRawList: React.FC<LogRawListProps> = ({ entries }) => {
               }}
             >
               {/* 日志行摘要 */}
-              <div
+              <button
+                type="button"
+                aria-expanded={isExpanded}
+                aria-controls={`log-entry-detail-${entry.id}`}
                 style={{
+                  width: '100%',
+                  border: 0,
                   padding: '10px 14px',
                   display: 'flex',
                   alignItems: 'center',
                   gap: 10,
                   cursor: 'pointer',
                   flexWrap: 'wrap',
+                  color: 'inherit',
+                  background: 'transparent',
+                  textAlign: 'left',
+                  minHeight: 44,
+                  font: 'inherit',
                 }}
                 onClick={() => setExpandedEntry(isExpanded ? null : entry.id)}
               >
@@ -252,6 +328,7 @@ const LogRawList: React.FC<LogRawListProps> = ({ entries }) => {
                 <Tag style={{ fontSize: 10, margin: 0, height: 18, lineHeight: '18px', fontFamily: 'var(--font-mono)' }} color="default">
                   {entry.id}
                 </Tag>
+                {entry.lineNumber && <span className="log-flow-step-duration">第 {entry.lineNumber} 行</span>}
                 <span style={{ fontSize: 12, color: 'var(--text-muted)', fontFamily: 'monospace' }}>
                   {entry.timestamp}
                 </span>
@@ -288,11 +365,12 @@ const LogRawList: React.FC<LogRawListProps> = ({ entries }) => {
                 <span style={{ fontSize: 12, color: 'var(--text-muted)', fontFamily: 'monospace' }}>
                   {formatDuration(entry.duration)}
                 </span>
-              </div>
+              </button>
 
               {/* 展开详情 */}
               {isExpanded && (
                 <div
+                  id={`log-entry-detail-${entry.id}`}
                   style={{
                     padding: '12px 14px',
                     borderTop: '1px solid var(--border-color)',
@@ -392,6 +470,26 @@ const LogRawList: React.FC<LogRawListProps> = ({ entries }) => {
           );
         })}
       </div>
+
+      {entries.length === 0 ? (
+        <div style={{ padding: '32px 16px', textAlign: 'center', color: 'var(--text-muted)' }} role="status">
+          当前文件没有可识别的日志条目。
+        </div>
+      ) : filteredEntries.length === 0 ? (
+        <div style={{ padding: '32px 16px', textAlign: 'center', color: 'var(--text-muted)' }} role="status">
+          <p style={{ margin: '0 0 12px' }}>当前筛选范围没有匹配的日志条目。</p>
+          <Button onClick={() => {
+            setSearchText('');
+            setDebouncedSearchText('');
+            setStatusFilter('all');
+            setDomainFilter('all');
+            setLevelFilter('all');
+            setTimeRange(null);
+          }}>
+            清除全部筛选
+          </Button>
+        </div>
+      ) : null}
 
       {hasMore && (
         <div style={{ textAlign: 'center', padding: '16px 0' }}>

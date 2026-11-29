@@ -5,6 +5,7 @@ import {
   extractTopLevelNumericField,
   hasNetlogErrorMarker,
   hasNetlogSourceDependencyMarker,
+  canSafelyProbeNetlogEvent,
 } from './netlogEventJsonProbe';
 
 describe('netlogEventJsonProbe', () => {
@@ -39,8 +40,30 @@ describe('netlogEventJsonProbe', () => {
   it('检测非零错误 marker 和 source dependency marker', () => {
     expect(hasNetlogErrorMarker('{"params":{"net_error":-7}}')).toBe(true);
     expect(hasNetlogErrorMarker('{"params":{"error_code":0}}')).toBe(false);
+    expect(hasNetlogErrorMarker('{"params":{"net_error":0,"error_code":42}}')).toBe(true);
+    expect(hasNetlogErrorMarker('{"params":{"net_error":"0"}}')).toBe(false);
     expect(hasNetlogSourceDependencyMarker('{"params":{"source_dependency":{"id":1}}}')).toBe(true);
     expect(hasNetlogSourceDependencyMarker('{"params":{"dependencies":[{"id":1}]}}')).toBe(true);
     expect(hasNetlogSourceDependencyMarker('{"params":{"url":"https://example.com"}}')).toBe(false);
+  });
+
+  it('never reads a numeric prefix or a nested source as an event field', () => {
+    expect(extractTopLevelNumberLikeField('{"time":"12junk"}', 'time')).toBeUndefined();
+    expect(extractTopLevelNumberLikeField('{"time":12junk}', 'time')).toBeUndefined();
+    expect(extractTopLevelNumberLikeField('{"time":1.25e2}', 'time')).toBe(125);
+    expect(extractSourceId('{"params":{"source":{"id":99,"type":1}},"source":{"id":7,"type":2}}')).toBe(7);
+    expect(extractSourceId('{"source":{"id":7junk,"type":2}}')).toBeUndefined();
+  });
+
+  it('sends unsafe shapes and malformed syntax through full parsing', () => {
+    const json = '{"time":"1","type":1,"source":{"id":7,"type":2},"phase":0,"params":{"note":"中文"}}';
+    expect(canSafelyProbeNetlogEvent(json)).toBe(true);
+    for (const bad of [json.replace('"1"', '"1junk"'), json.replace('"phase":0', '"phase":9'),
+      json.replace('"中文"', 'bad'), json.replace('"time":"1"', '"time":"1","time":"2"'),
+      json.replace('"note":"中文"', '"source":{"id":99,"type":1}'),
+      json.replace('"note":"中文"', '"net_error":-7.5'),
+      json.replace('"params":{"note":"中文"}', '"params":null')]) {
+      expect(canSafelyProbeNetlogEvent(bad)).toBe(false);
+    }
   });
 });

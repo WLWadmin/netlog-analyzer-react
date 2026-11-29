@@ -1,5 +1,7 @@
 import type { DnsIpEvidenceSummary } from '../diagnosis/ipEvidence';
-import { fatalFileQuality, FileQualityError } from '../parsers/shared/fileQuality';
+import { fatalFileQuality, FileQualityError, readNetlogTime } from '../parsers/shared/fileQuality';
+import { createNetlogEventQuality } from '../parsers/netlog/eventQuality';
+import { isRecord } from '../parsers/shared/rootFormatGuard';
 import { createJsonPrimitiveGuard } from '../parsers/shared/jsonPrimitiveGuard';
 import { createNetlogEndpointEvidenceReducer } from './netlogEndpointEvidenceReducer';
 import { createNetlogDnsStateReducer } from './netlogDnsStateReducer';
@@ -24,6 +26,7 @@ import {
   extractTopLevelNumericField,
   hasNetlogErrorMarker,
   hasNetlogSourceDependencyMarker,
+  canSafelyProbeNetlogEvent,
 } from './netlogEventJsonProbe';
 import {
   ChunkedNumericColumn,
@@ -33,6 +36,7 @@ import {
 } from './chunkedNumericColumn';
 
 export interface CompactEventIndex {
+  qualityReport?: import('../parsers/shared/fileQuality').FileQualityReport;
   count: number;
   time: NumericColumn;
   typeId: NumericColumn;
@@ -92,6 +96,7 @@ export interface NetlogIndexableFile {
 }
 
 export interface NetlogCompactEventIndexOptions {
+  beforeAllocate?: (bytes: number) => void;
   stream?: ReadableStream<Uint8Array>;
   onTopLevelField?: (key: string, value: unknown) => void;
   onEvent?: (event: unknown, trace: { eventId: number; byteStart: number; byteEnd: number; eventRoot: string }) => void;
@@ -116,22 +121,22 @@ function decodeAscii(bytes: number[]): string {
   return String.fromCharCode(...bytes);
 }
 
-function emptyIndex(): CompactEventIndex {
+function emptyIndex(beforeAllocate?: (bytes: number) => void): CompactEventIndex {
   return {
     count: 0,
-    time: new ChunkedNumericColumn(Float64Array),
-    typeId: new ChunkedNumericColumn(Uint32Array),
-    sourceTypeId: new ChunkedNumericColumn(Uint32Array),
-    sourceId: new ChunkedNumericColumn(Uint32Array),
-    phase: new ChunkedNumericColumn(Uint8Array),
-    flags: new ChunkedNumericColumn(Uint8Array),
-    byteStart: new ChunkedNumericColumn(Float64Array),
-    byteEnd: new ChunkedNumericColumn(Float64Array),
+    time: new ChunkedNumericColumn(Float64Array, 65536, beforeAllocate),
+    typeId: new ChunkedNumericColumn(Uint32Array, 65536, beforeAllocate),
+    sourceTypeId: new ChunkedNumericColumn(Uint32Array, 65536, beforeAllocate),
+    sourceId: new ChunkedNumericColumn(Uint32Array, 65536, beforeAllocate),
+    phase: new ChunkedNumericColumn(Uint8Array, 65536, beforeAllocate),
+    flags: new ChunkedNumericColumn(Uint8Array, 65536, beforeAllocate),
+    byteStart: new ChunkedNumericColumn(Float64Array, 65536, beforeAllocate),
+    byteEnd: new ChunkedNumericColumn(Float64Array, 65536, beforeAllocate),
     eventTypeNames: {},
     sourceTypeNames: {},
-    sourceDependencyFrom: new ChunkedNumericColumn(Uint32Array),
-    sourceDependencyTo: new ChunkedNumericColumn(Uint32Array),
-    sourceDependencyEventId: new ChunkedNumericColumn(Uint32Array),
+    sourceDependencyFrom: new ChunkedNumericColumn(Uint32Array, 65536, beforeAllocate),
+    sourceDependencyTo: new ChunkedNumericColumn(Uint32Array, 65536, beforeAllocate),
+    sourceDependencyEventId: new ChunkedNumericColumn(Uint32Array, 65536, beforeAllocate),
     sourceUrls: {},
     sourceHosts: {},
     sourceErrorCodes: {},
@@ -338,8 +343,8 @@ function applyConstants(index: CompactEventIndex, constants: unknown) {
   const value = constants as Record<string, unknown>;
   index.eventTypeNames = buildReverseNameMap(value.logEventTypes || value.eventTypes);
   index.sourceTypeNames = buildReverseNameMap(value.logSourceType || value.sourceTypes || value.logSourceTypes);
-  const timeTickOffset = Number(value.timeTickOffset);
-  if (Number.isFinite(timeTickOffset)) index.timeTickOffset = timeTickOffset;
+  const timeTickOffset = readNetlogTime(value.timeTickOffset);
+  if (timeTickOffset !== undefined) index.timeTickOffset = timeTickOffset;
 }
 
 function pushEvent(index: CompactEventIndex, event: any, byteStart: number, byteEnd: number) {
@@ -351,7 +356,7 @@ function pushEvent(index: CompactEventIndex, event: any, byteStart: number, byte
   appendColumn(index.sourceTypeId, Number(event?.source?.type ?? event?.source_type) || 0);
   appendColumn(index.sourceId, sourceId);
   appendColumn(index.phase, Number(event?.phase) || 0);
-  appendColumn(index.flags, event?.params?.net_error || event?.params?.error_code ? 1 : 0);
+  appendColumn(index.flags, hasErrorParams(event) ? 1 : 0);
   appendColumn(index.byteStart, byteStart);
   appendColumn(index.byteEnd, byteEnd);
   if (sourceId > 0) {
@@ -377,18 +382,18 @@ function pushEvent(index: CompactEventIndex, event: any, byteStart: number, byte
 
 function pushProbedEvent(
   index: CompactEventIndex,
-  fields: { time?: number; typeId: number; sourceTypeId?: number; sourceId?: number; phase?: number; hasError?: boolean; errorCode?: number },
+  fields: { time?: number; typeId: number; sourceTypeId?: number; sourceId?: number; phase?: number; hasError?: boolean; errorCode?: number; quarantined?: boolean },
   byteStart: number,
   byteEnd: number
 ) {
   const eventId = index.count;
   index.count += 1;
-  appendColumn(index.time, fields.time || 0);
+  appendColumn(index.time, fields.time ?? 0);
   appendColumn(index.typeId, fields.typeId || 0);
   appendColumn(index.sourceTypeId, fields.sourceTypeId || 0);
   appendColumn(index.sourceId, fields.sourceId || 0);
   appendColumn(index.phase, fields.phase || 0);
-  appendColumn(index.flags, fields.hasError ? 1 : 0);
+  appendColumn(index.flags, fields.quarantined ? 2 : fields.hasError ? 1 : 0);
   appendColumn(index.byteStart, byteStart);
   appendColumn(index.byteEnd, byteEnd);
   const sourceId = fields.sourceId || 0;
@@ -401,7 +406,8 @@ function pushProbedEvent(
 
 function hasErrorParams(event: any): boolean {
   const params = event?.params;
-  return Boolean(params?.net_error || params?.error_code);
+  return [params?.net_error, params?.error_code].some(value =>
+    value !== undefined && value !== null && value !== 0 && value !== '0' && value !== false && value !== '');
 }
 
 function eventName(index: CompactEventIndex, typeId: number): string {
@@ -478,10 +484,9 @@ function extractProbedDependencySourceIds(eventJson: string): number[] {
 function extractProbedErrorCode(eventJson: string): number | undefined {
   const paramsBlock = extractJsonObjectBlock(eventJson, 'params');
   if (!paramsBlock) return undefined;
-  const match = paramsBlock.match(/"(?:net_error|error_code)"\s*:\s*(-?\d+)/);
-  if (!match) return undefined;
-  const value = Number(match[1]);
-  return Number.isFinite(value) ? value : undefined;
+  const value = extractTopLevelNumberLikeField(paramsBlock, 'net_error')
+    ?? extractTopLevelNumberLikeField(paramsBlock, 'error_code');
+  return value !== undefined && Number.isSafeInteger(value) ? value : undefined;
 }
 
 function hasSocketDependencyLikeShape(eventJson: string): boolean {
@@ -492,9 +497,11 @@ function hasSocketDependencyLikeShape(eventJson: string): boolean {
     /"(?:source_id|sourceId|parent_source_id|parentSourceId|url_request_source_id|urlRequestSourceId|request_source_id|requestSourceId|stream_source_id|streamSourceId|socket_source_id|socketSourceId|connect_job_source_id|connectJobSourceId|job_source_id|jobSourceId)"\s*:/.test(paramsBlock);
 }
 
-function topCounts(ids: NumericColumn, names: Record<number, string> | undefined): Array<{ name: string; count: number }> {
+function topCounts(ids: NumericColumn, names: Record<number, string> | undefined, flags: NumericColumn): Array<{ name: string; count: number }> {
   const counts = new Map<number, number>();
+  let position = 0;
   for (const id of numericColumnValues(ids)) {
+    if (numericColumnAt(flags, position++) === 2) continue;
     counts.set(id, (counts.get(id) || 0) + 1);
   }
   return Array.from(counts.entries())
@@ -516,8 +523,8 @@ function buildDataLoadedView(file: NetlogIndexableFile, index: CompactEventIndex
     hasNetLogInfo: topLevelKeys.has('netLogInfo'),
     eventTypeCount: Object.keys(index.eventTypeNames || {}).length,
     sourceTypeCount: Object.keys(index.sourceTypeNames || {}).length,
-    topEventTypes: topCounts(index.typeId, index.eventTypeNames),
-    topSourceTypes: topCounts(index.sourceTypeId, index.sourceTypeNames),
+    topEventTypes: topCounts(index.typeId, index.eventTypeNames, index.flags),
+    topSourceTypes: topCounts(index.sourceTypeId, index.sourceTypeNames, index.flags),
     evidenceGaps: [],
   };
   if (!view.hasPolledData) view.evidenceGaps.push('未发现 polledData，DNS server、代理配置和系统网络配置可能缺失。');
@@ -551,7 +558,7 @@ export async function buildNetlogCompactEventIndex(
   file: NetlogIndexableFile,
   options: NetlogCompactEventIndexOptions = {}
 ): Promise<NetlogDatasetIndexResult> {
-  const index = emptyIndex();
+  const index = emptyIndex(options.beforeAllocate);
   const parseSkipStats: NetlogDatasetParseSkipStats = {
     lightweightParseSkippedEvents: 0,
     lightweightParseSkippedBytes: 0,
@@ -572,6 +579,7 @@ export async function buildNetlogCompactEventIndex(
   const prerenderStateReducer = createNetlogPrerenderStateReducer();
   const topLevelKeys = new Set<string>();
   const reader = (options.stream ?? file.stream()).getReader();
+  const quality = createNetlogEventQuality();
   const decoder = new TextDecoder();
 
   let absoluteByteOffset = 0;
@@ -618,6 +626,7 @@ export async function buildNetlogCompactEventIndex(
     if (objectByteParts.length === 0) return current;
     objectByteParts.push(current);
     const byteLength = objectByteParts.reduce((sum, part) => sum + part.length, 0);
+    options.beforeAllocate?.(byteLength);
     const merged = new Uint8Array(byteLength);
     let offset = 0;
     for (const part of objectByteParts) {
@@ -636,7 +645,7 @@ export async function buildNetlogCompactEventIndex(
     skipPrimitive = undefined;
     skipInString = false;
     skipEscape = false;
-    skipValueBytes = ['constants', 'polledData', 'systemInfo'].includes(pendingKey) ? [] : null;
+    skipValueBytes = ['constants', 'polledData', 'systemInfo', 'clientInfo'].includes(pendingKey) ? [] : null;
   };
 
   const finishSkippedValue = () => {
@@ -674,7 +683,7 @@ export async function buildNetlogCompactEventIndex(
   const finishObject = async (eventBytes: Uint8Array, byteEnd: number) => {
     const eventJson = decoder.decode(eventBytes);
     const probedTypeId = extractTopLevelNumericField(eventJson, 'type');
-    if (probedTypeId !== undefined) {
+    if (probedTypeId !== undefined && !options.onEvent && canSafelyProbeNetlogEvent(eventJson)) {
       const probedTypeName = eventName(index, probedTypeId);
       const probedSourceTypeId = extractSourceTypeId(eventJson);
       const probedSourceTypeName = sourceTypeName(index, probedSourceTypeId || 0);
@@ -688,6 +697,11 @@ export async function buildNetlogCompactEventIndex(
       ) {
         const sourceId = extractSourceId(eventJson);
         const eventId = index.count;
+        quality.accept({
+          time: extractTopLevelNumberLikeField(eventJson, 'time'), type: probedTypeId,
+          source: { id: sourceId, type: probedSourceTypeId },
+          phase: extractTopLevelNumericField(eventJson, 'phase'),
+        }, eventId, eventRoot);
         pushProbedEvent(index, {
           time: extractTopLevelNumberLikeField(eventJson, 'time'),
           typeId: probedTypeId,
@@ -716,6 +730,11 @@ export async function buildNetlogCompactEventIndex(
       ) {
         const eventId = index.count;
         const sourceId = extractSourceId(eventJson) || 0;
+        quality.accept({
+          time: extractTopLevelNumberLikeField(eventJson, 'time'), type: probedTypeId,
+          source: { id: sourceId, type: probedSourceTypeId },
+          phase: extractTopLevelNumericField(eventJson, 'phase'),
+        }, eventId, eventRoot);
         const byteStart = objectStart;
         const dependencySourceIds = extractProbedDependencySourceIds(eventJson);
         pushProbedEvent(index, {
@@ -760,11 +779,21 @@ export async function buildNetlogCompactEventIndex(
     }
     const event = JSON.parse(eventJson);
     const eventId = index.count;
+    if (!quality.accept(event, eventId, eventRoot)) {
+      // Keep the exact byte directory and ordinal for raw inspection. No bad
+      // event enters state reducers, source links or error postings.
+      pushProbedEvent(index, { time: NaN, typeId: 0, quarantined: true }, objectStart, byteEnd);
+      options.onEvent?.(event, { eventId, byteStart: objectStart, byteEnd, eventRoot });
+      resetObjectBytes();
+      objectStart = -1;
+      return;
+    }
     pushEvent(index, event, objectStart, byteEnd);
     const typeId = Number(event?.type) || 0;
     const sourceTypeId = Number(event?.source?.type ?? event?.source_type) || 0;
     const typeName = eventName(index, typeId);
-    const dependencySourceIds = extractDependencySourceIds(event?.params);
+    const params = isRecord(event.params) ? event.params : undefined;
+    const dependencySourceIds = extractDependencySourceIds(params);
     const shouldUseLightweightGate = isLightweightCountEventName(typeName) &&
       !options.onEvent &&
       !hasErrorParams(event) &&
@@ -790,7 +819,7 @@ export async function buildNetlogCompactEventIndex(
       sourceId: Number(event?.source?.id ?? event?.source_id) || 0,
       sourceTypeName: sourceTypeName(index, sourceTypeId),
       phase: Number(event?.phase) || 0,
-      params: event?.params,
+      params,
       eventJson,
     };
     endpointReducer.accept(seed);
@@ -1060,9 +1089,13 @@ export async function buildNetlogCompactEventIndex(
   }
 
   if (!eventsSeen || !eventsEnded || !rootEnded || objectDepth !== 0) throw fatalFileQuality('netlog', 'syntax');
+  index.qualityReport = quality.finish();
+  // Posting arrays, cursors and Map workspaces overlap the primary columns.
+  // Preflight an upper bound before constructing them; settlement uses actual buffers.
+  options.beforeAllocate?.(index.count * 32 + (index.sourceDependencyFrom?.length ?? 0) * 64 + 8);
   buildNetlogSecondaryIndexes(index);
 
-  return {
+  const output: NetlogDatasetIndexResult = {
     index,
     parseSkipStats,
     endpointEvidence: endpointReducer.finish(),
@@ -1080,4 +1113,13 @@ export async function buildNetlogCompactEventIndex(
     modulesState: modulesStateReducer.finish(),
     prerenderState: prerenderStateReducer.finish(),
   };
+  if (index.qualityReport.assessment?.availability === 'partial') {
+    const gap = '存在隔离的坏事件；状态、未命中和缺少事件不能证明正常或恢复。请复核原始事件与文件质量。';
+    for (const view of [output.dataLoaded, output.dnsState, output.proxyState, output.quicState,
+      output.http2State, output.socketsState, output.cacheState, output.altSvcState,
+      output.streamPoolState, output.reportingState, output.timelineState, output.modulesState, output.prerenderState]) {
+      view.evidenceGaps.push(gap);
+    }
+  }
+  return output;
 }

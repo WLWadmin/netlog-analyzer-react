@@ -16,6 +16,7 @@ import type {
   FileFormatProbeProgress,
 } from './probeFileFormat';
 import type { AnalysisProgress } from './analysisProgress';
+import type { WorkerClientOptions } from '../workers/workerClient';
 
 // Small files reuse one memory-backed File so probing and parsing do not read
 // the original disk-backed Blob separately.
@@ -169,6 +170,8 @@ function isStrictMatch(verdict: ProbeVerdict): boolean {
 export function createExecutableFileFormatRegistry(options: {
   useWorker: boolean;
   traceEnabled?: boolean;
+  replacement?: WorkerClientOptions['replacement'];
+  traceOwnerId?: string;
 }): FileFormatRegistry {
   const adapters: FileFormatAdapter<UploadedParseResult>[] =
     BUILT_IN_FORMAT_PROBES
@@ -199,7 +202,10 @@ export function createExecutableFileFormatRegistry(options: {
           fileTypeHint,
           isTextLog: probeAdapter.parserId === 'go-service-log@1',
           useWorker: options.useWorker,
+          replacement: options.replacement,
           taskId: context.taskId,
+          traceOwnerId: options.traceOwnerId,
+          isCancelled: context.isCancelled,
           containerHint: input.container,
           onStructuredProgress: context.onProgress,
         });

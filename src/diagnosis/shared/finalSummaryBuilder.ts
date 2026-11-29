@@ -100,6 +100,18 @@ function hasExplicitFailureEvidence(card: DiagnosticCard): boolean {
   return /ERR_[A-Z0-9_]+|name_not_resolved|net_error\s*[:：=]?\s*-?\d+|error_code\s*[:：=]?\s*-?\d+|错误码\s*[:：=]?\s*-?\d+|\b-\d{2,4}\b|连接失败|握手失败|reset|refused|timed?\s*out|超时/i.test(text);
 }
 
+function isAnchoredFailureEvidence(evidence: DiagnosticEvidence): boolean {
+  if (evidence.source === 'derived') return false;
+  const text = [evidence.label, evidence.value, evidence.detail || ''].join(' ');
+  const hasFailure = /ERR_[A-Z0-9_]+|name_not_resolved|net_error\s*[:：=]?\s*-?\d+|error_code\s*[:：=]?\s*-?\d+|错误码\s*[:：=]?\s*-?\d+|\b-\d{2,4}\b|连接失败|握手失败|reset|refused|timed?\s*out|超时/i.test(text);
+  const hasAnchor = Boolean(
+    evidence.requestIds?.length
+    || evidence.sourceIds?.length
+    || evidence.eventIds?.length
+  );
+  return hasFailure && hasAnchor;
+}
+
 function isOnlyDerivedEvidence(card: DiagnosticCard): boolean {
   return card.evidence.length > 0 && card.evidence.every(e => e.source === 'derived');
 }
@@ -125,7 +137,7 @@ function isTtfbWithoutNetworkFailure(card: DiagnosticCard): boolean {
 
 function isProxyConfigOnly(card: DiagnosticCard): boolean {
   if (card.category !== 'proxy') return false;
-  if (hasExplicitFailureEvidence(card)) return false;
+  if (hasRequestScopedFailureEvidence(card)) return false;
   const text = cardEvidenceText(card);
   return /代理|proxy|PAC|VPN|配置|模式|服务器/i.test(text);
 }
@@ -169,22 +181,8 @@ function isGenericFailureSymptom(card: DiagnosticCard): boolean {
   return /ERR_FAILED|通用请求失败/i.test(cardEvidenceText(card));
 }
 
-function hasCorrelationAnchor(card: DiagnosticCard): boolean {
-  if (card.navigationTarget) return true;
-  if (card.relatedRequestIds?.length) return true;
-  if (card.relatedSourceIds?.length) return true;
-  if (card.relatedEventIds?.length) return true;
-  if (card.evidence.some(e => e.requestIds?.length || e.sourceIds?.length || e.eventIds?.length)) return true;
-
-  const text = cardEvidenceText(card);
-  return (
-    /host|hostname|域名|requestId|sourceId|eventId|URL|url/i.test(text) ||
-    /\b[a-z0-9.-]+\.[a-z]{2,}\b/i.test(text)
-  );
-}
-
 function hasRequestScopedFailureEvidence(card: DiagnosticCard): boolean {
-  return hasExplicitFailureEvidence(card) && hasCorrelationAnchor(card);
+  return card.evidence.some(isAnchoredFailureEvidence);
 }
 
 function canBeConfirmedRootCause(card: DiagnosticCard): boolean {
@@ -265,6 +263,10 @@ function determineConclusionKind(
   if (card.category === 'quality' && (!summary.quality.isDiagnosable || card.severity === 'critical')) {
     return 'needs-more-data';
   }
+  if (summary.quality.dataIncomplete) return card.confidence === 'low' ? 'needs-more-data' : 'symptom-only';
+  if (mode === 'netlog' && (
+    card.id.startsWith('netlog-proxy-request-') || card.id.startsWith('netlog-lifecycle-')
+  )) return 'symptom-only';
   if (isGenericFailureSymptom(card)) {
     return 'symptom-only';
   }
@@ -357,11 +359,12 @@ function buildCandidateValidationAction(card: DiagnosticCard, priority: number):
   };
 }
 
-function buildCandidateActionGroups(cards: DiagnosticCard[]): ActionGroup[] {
+function buildCandidateActionGroups(cards: DiagnosticCard[], allowProxyComparison = true): ActionGroup[] {
   const grouped = new Map<DiagnosticRole, FinalAction[]>();
 
   cards.forEach(card => {
     getPlaybookActions(card.category).forEach((action, index) => {
+      if (!allowProxyComparison && card.category === 'proxy' && action.role === 'user') return;
       const list = grouped.get(action.role) || [];
       const next = toFinalAction(action, card.id, list.length + index + 1);
       if (!list.some(item => item.title === next.title && item.command === next.command)) {
@@ -525,9 +528,9 @@ function dedupeMissingInfo(items: MissingInfoItem[], limit = 6): MissingInfoItem
   return result;
 }
 
-function buildActionGroups(cards: DiagnosticCard[], _missingInfo: MissingInfoItem[]): ActionGroup[] {
+function buildActionGroups(cards: DiagnosticCard[], allowProxyComparison = true): ActionGroup[] {
   const grouped = new Map<DiagnosticRole | 'collect', FinalAction[]>();
-  buildNetErrorKnowledgeActionGroups(cards).forEach(group => {
+  buildNetErrorKnowledgeActionGroups(cards, { allowProxyComparison }).forEach(group => {
     grouped.set(group.role, group.actions);
   });
 
@@ -554,7 +557,7 @@ function buildActionGroups(cards: DiagnosticCard[], _missingInfo: MissingInfoIte
     .sort((a, b) => a.priority - b.priority);
 }
 
-function buildGuardedActionGroups(cards: DiagnosticCard[], headline: FinalConclusion[]): ActionGroup[] {
+function buildGuardedActionGroups(cards: DiagnosticCard[], headline: FinalConclusion[], mode: FinalDiagnosisMode): ActionGroup[] {
   const headlineCardIds = new Set(headline.flatMap(item => item.relatedCardIds));
   const primaryCards = cards.filter(card => isPrimaryActionCard(card, headlineCardIds));
   const candidateCards = cards.filter(card => headlineCardIds.has(card.id) && isNetworkStateFactOnly(card));
@@ -565,8 +568,8 @@ function buildGuardedActionGroups(cards: DiagnosticCard[], headline: FinalConclu
   // 候选状态不能直接当根因处理，但小白仍需要按角色做低风险验证。
   // 只使用 playbook 的验证动作，不复用候选卡可能过度定因的原始动作。
   return mergeActionGroups([
-    ...buildCandidateActionGroups(proxyEnvironmentCards),
-    ...buildActionGroups(primaryCards, []),
+    ...buildCandidateActionGroups(proxyEnvironmentCards, mode !== 'netlog'),
+    ...buildActionGroups(primaryCards, mode !== 'netlog'),
     ...buildCandidateActionGroups(otherCandidateCards),
   ]);
 }
@@ -590,7 +593,7 @@ function buildCluster(
   const impactScope = calculateImpactScope({ cards: sortedCards });
 
   return {
-    id: `cluster-${category}`,
+    id: `cluster-${category}-${primary.id}`,
     category,
     title: `${CATEGORY_LABELS[category]}类线索`,
     kind: determineConclusionKind(primary, mode, summary),
@@ -711,14 +714,50 @@ function buildExecutiveSummary(summary: FinalDiagnosisSummary): string {
   return `${first.userFacingSummary}。${first.impact}。置信度：${first.confidenceText}。${action}`;
 }
 
+export function getNetlogFindings(summary: FinalDiagnosisSummary, includePrimary = (_cardId: string) => true): FinalConclusion[] {
+  const headlineIds = new Set(summary.headline.map(item => item.id));
+  const additional = summary.rootCauseClusters.flatMap((cluster, index) => {
+    const id = `final-netlog-${cluster.cards[0]?.id}`;
+    return !cluster.cards.length || headlineIds.has(id) || !includePrimary(cluster.cards[0].id)
+      ? [] : [buildConclusion(cluster, 'netlog', index + 1, summary.missingInfo)];
+  });
+  const findings = [...summary.headline.filter(item => includePrimary(item.relatedCardIds[0])), ...additional];
+  const scopedFailures = new Set(summary.expertCards.flatMap(card => {
+    if (!card.id.startsWith('netlog-proxy-request-')) return [];
+    const error = card.evidence.find(item => item.label === '请求终态错误')?.value.match(/\bERR_[A-Z0-9_]+\b/)?.[0];
+    return error ? (card.relatedRequestIds || []).map(id => `${id}:${error}`) : [];
+  }));
+  if (!scopedFailures.size) return findings;
+  const cardsById = new Map(summary.expertCards.map(card => [card.id, card]));
+  return findings.filter(item => {
+    const [id] = item.relatedCardIds;
+    if (item.category !== 'proxy' || item.relatedCardIds.length !== 1 || !/^netlog-\d+$/.test(id)) return true;
+    const card = cardsById.get(id);
+    const error = card?.title.match(/\bERR_[A-Z0-9_]+\b/)?.[0];
+    const requestIds = card?.relatedRequestIds || [];
+    // The scoped card already shows the same single request and terminal
+    // code. Keep the generic card in the expert report and shared evidence.
+    return !error || requestIds.length !== 1 || (card?.scope.affectedRequestCount ?? 0) > 1
+      || !scopedFailures.has(`${requestIds[0]}:${error}`);
+  });
+}
+
 export function buildFinalDiagnosisSummary(
   diagnosisSummary: DiagnosisSummary,
   mode: FinalDiagnosisMode
 ): FinalDiagnosisSummary {
-  const cards = (diagnosisSummary.cards || []).map(card => ({
-    ...card,
-    actions: enrichActionsWithPlaybook(card),
-  }));
+  const cards = (diagnosisSummary.cards || []).map(card => {
+    const actions = enrichActionsWithPlaybook(card);
+    if (mode !== 'netlog' || card.category !== 'proxy') return { ...card, actions };
+    // Only a finding tied to this request's recorded proxy selection can
+    // suggest a proxy on/off comparison. Keep its own verified instructions.
+    return {
+      ...card,
+      actions: card.id.startsWith('netlog-proxy-request-')
+        ? actions.filter(action => card.actions.some(specific => specific.role === action.role && specific.title === action.title))
+        : actions.filter(action => action.role !== 'user'),
+    };
+  });
   const qualityMissing = buildMissingInfoFromQuality(diagnosisSummary.quality);
 
   if (cards.length === 0) {
@@ -738,7 +777,7 @@ export function buildFinalDiagnosisSummary(
       status: 'insufficient-data',
       headline: [],
       rootCauseClusters: [],
-      actionPlan: buildActionGroups([], missingInfo),
+      actionPlan: buildActionGroups([]),
       missingInfo,
       expertCards: [],
       executiveSummary: '',
@@ -755,25 +794,24 @@ export function buildFinalDiagnosisSummary(
     ...buildCommonNetworkInfoMissingInfo(),
   ]);
 
-  const byCategory = new Map<DiagnosticCategory, DiagnosticCard[]>();
-  sortedExpertCards.forEach(card => {
-    const list = byCategory.get(card.category) || [];
-    list.push(card);
-    byCategory.set(card.category, list);
-  });
-
-  const categoryClusters = Array.from(byCategory.entries())
-    .map(([category, clusterCards]) => buildCluster(category, clusterCards, mode, diagnosisSummary))
+  const categoryClusters = sortedExpertCards
+    .map(card => buildCluster(card.category, [card], mode, diagnosisSummary))
     .sort((a, b) => b.score - a.score);
   const episodeClusters = buildIncidentEpisodes(sortedExpertCards, { dataIncomplete: diagnosisSummary.quality.dataIncomplete })
     .map(episode => buildClusterFromEpisode(episode, mode, diagnosisSummary))
     .sort((a, b) => b.score - a.score);
   const clusters = episodeClusters.length > 0 ? episodeClusters : categoryClusters;
+  if (mode === 'netlog' && episodeClusters.length > 0) {
+    const groupedCardIds = new Set(episodeClusters.flatMap(cluster => cluster.cards.map(card => card.id)));
+    // A separate failure episode must not remove measured slow requests or
+    // an observed proxy environment from the list of findings.
+    clusters.push(...categoryClusters.filter(({ cards: [card] }) => !groupedCardIds.has(card.id)
+      && (card.id.startsWith('netlog-lifecycle-') || isPositiveProxyConfigOnly(card))));
+  }
 
   const modeMissing = buildModeMissingInfo(mode, []);
   const missingInfo = dedupeMissingInfo([...preliminaryMissing, ...modeMissing]);
   const headline = clusters
-    .filter((cluster, index) => index === 0 || cluster.kind !== clusters[0].kind || cluster.category !== clusters[0].category)
     .slice(0, 3)
     .map((cluster, index) => buildConclusion(cluster, mode, index + 1, missingInfo));
 
@@ -799,7 +837,7 @@ export function buildFinalDiagnosisSummary(
         .slice(0, 3),
     })),
     rootCauseClusters: clusters,
-    actionPlan: buildGuardedActionGroups(sortedExpertCards, headline),
+    actionPlan: buildGuardedActionGroups(sortedExpertCards, headline, mode),
     missingInfo: finalMissingInfo,
     expertCards: sortedExpertCards,
     executiveSummary: '',

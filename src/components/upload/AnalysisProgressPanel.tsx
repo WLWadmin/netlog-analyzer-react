@@ -45,42 +45,6 @@ function completedLabel(label: string): string {
   return label.replace(/^正在/, '');
 }
 
-function useAnimatedPercent(progress: AnalysisProgress): number {
-  const targetPercent = Math.floor(progressRatio(progress) * 100);
-  const { taskId, resultReady } = progress;
-  // This is presentation-only interpolation, never a Worker fact or an ETA.
-  // Leave room before the next phase and keep long waits visibly active via CSS.
-  const phaseCount = Math.max(1, progress.phaseCount);
-  const phaseIndex = Math.min(Math.max(0, progress.phaseIndex), phaseCount - 1);
-  const ceiling = Math.max(targetPercent, Math.min(99, Math.ceil((phaseIndex + 1) / phaseCount * 100) - 1));
-  const [display, setDisplay] = useState({ taskId, percent: targetPercent });
-  const displayRef = useRef(display);
-
-  useEffect(() => {
-    const start = displayRef.current.taskId === taskId
-      ? Math.max(targetPercent, displayRef.current.percent) : targetPercent;
-    const publish = (percent: number) => {
-      // Only integer changes are visible; fractional updates must not render
-      // the entire panel while the Worker is parsing a large file.
-      const nextPercent = Math.floor(percent);
-      if (displayRef.current.taskId === taskId && displayRef.current.percent === nextPercent) return;
-      displayRef.current = { taskId, percent: nextPercent };
-      setDisplay(displayRef.current);
-    };
-    publish(start);
-    if (resultReady) return undefined;
-    const startedAt = Date.now();
-    const timer = window.setInterval(() => {
-      const waitingMs = Math.max(0, Date.now() - startedAt - 1_000);
-      publish(start + Math.max(0, ceiling - start) * (1 - Math.exp(-waitingMs / 45_000)));
-    }, 1_000);
-    return () => window.clearInterval(timer);
-  }, [targetPercent, taskId, ceiling, resultReady]);
-
-  return resultReady ? 100 : display.taskId !== taskId
-    ? targetPercent : Math.max(targetPercent, Math.floor(display.percent));
-}
-
 const AnalysisProgressPanel: React.FC<AnalysisProgressPanelProps> = ({
   progress,
   autoContinueAt,
@@ -103,16 +67,13 @@ const AnalysisProgressPanel: React.FC<AnalysisProgressPanelProps> = ({
     label: acceptedProgress.label,
     startedAt: Date.now(),
   }]);
-  const targetPercent = Math.floor(progressRatio(acceptedProgress) * 100);
-  const displayPercent = useAnimatedPercent(acceptedProgress);
-  const isEstimated = !acceptedProgress.resultReady && displayPercent > targetPercent;
-  const percentLabel = isEstimated ? '预估进度' : '任务完成度';
+  const displayPercent = Math.floor(progressRatio(acceptedProgress) * 100);
+  const percentLabel = '流程完成度';
 
   useEffect(() => {
     localStartedAt.current = Date.now();
     setNow(Date.now());
     // Elapsed time and the result countdown are displayed in seconds.
-    // The flowing indicator uses CSS and needs no high-frequency React timer.
     const timer = window.setInterval(() => setNow(Date.now()), 1_000);
     return () => window.clearInterval(timer);
   }, [acceptedProgress.taskId]);
@@ -174,17 +135,16 @@ const AnalysisProgressPanel: React.FC<AnalysisProgressPanelProps> = ({
       : '正在执行不可拆分的本地任务';
 
   return (
-    <div className="analysis-progress-panel" aria-live="polite">
+    <div className="analysis-progress-panel">
       <div className="analysis-progress-heading">
         <div className="analysis-progress-percent" aria-label={`${percentLabel} ${displayPercent}%`}>
           <strong>{displayPercent}%</strong>
           <span>{percentLabel}</span>
         </div>
-        <div className="analysis-progress-current">
+        <div className="analysis-progress-current" role="status" aria-live="polite" aria-atomic="true">
           <span>{acceptedProgress.resultReady ? '结果已就绪' : '当前任务'}</span>
           <h2>{acceptedProgress.label}</h2>
           <p>{workCopy}</p>
-          {isEstimated && <p>进度为等待期间的估算，实际完成以分析结果为准</p>}
         </div>
         <div className="analysis-progress-actions">
           <span aria-label={`已用时 ${formatElapsed(now - localStartedAt.current)}`}>
@@ -201,7 +161,7 @@ const AnalysisProgressPanel: React.FC<AnalysisProgressPanelProps> = ({
       </div>
 
       <div
-        className={`analysis-progress-track${acceptedProgress.resultReady ? '' : ' is-active'}`}
+        className="analysis-progress-track"
         role="progressbar"
         aria-label={acceptedProgress.label}
         aria-valuemin={0}

@@ -4,6 +4,22 @@ import { parseHar } from '../../harParser';
 import { parseHarInput } from '../../utils/parseHarInput';
 import HarSummaryCards from './HarSummaryCards';
 
+it('keeps statistics explanations accessible in the compact workbench disclosure', () => {
+  const result = parseHar({ log: { entries: [{
+    request: { url: 'https://example.test/' }, response: { status: 200, _transferSize: 128, content: { size: 256 } },
+    time: 100, timings: { send: 0, wait: 100, receive: 0 },
+  }] } });
+  render(<HarSummaryCards result={result} compact fileSize={1024} />);
+  expect(screen.getByText('统计口径与文件体积说明')).toBeInTheDocument();
+  // The test verifies the native disclosure's initial DOM state.
+  // eslint-disable-next-line testing-library/no-node-access
+  expect(screen.getByText('统计口径与文件体积说明').closest('details')).not.toHaveAttribute('open');
+  expect(screen.getByText('传输大小仅计已记录的字节，文件体积不等于下载量。')).toBeInTheDocument();
+  expect(screen.getByText(/HAR 文件 1.0 KB/)).toBeInTheDocument();
+  expect(screen.getByText('已知大小合计 · 覆盖 1/1')).toBeInTheDocument();
+  expect(screen.getByRole('group', { name: '总传输大小' })).toHaveTextContent('128 B');
+});
+
 it('does not report no failures or zero slow requests without outcome and duration samples', () => {
   const result = parseHar({ log: { entries: [{ request: { url: 'https://example.test/' }, response: {} }] } });
   render(<HarSummaryCards result={result} />);

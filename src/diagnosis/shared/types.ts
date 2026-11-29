@@ -58,6 +58,13 @@ export interface DiagnosticEvidence {
   originalSource?: 'har' | 'netlog';
   /** 联合诊断：与另一源的证据是否冲突 */
   conflictWith?: string;
+  /** An observed terminal field for this exact object; prose is never an outcome. */
+  terminalObservation?: {
+    state: 'failed' | 'succeeded';
+    timeMs: number;
+    clock: 'epoch' | 'relative';
+    objectKey: string;
+  };
 }
 
 export interface DiagnosticAction {
@@ -95,6 +102,8 @@ export interface DiagnosticNavigationTarget {
 }
 
 export interface DiagnosticCard {
+  /** Immutable evidence owners captured when this diagnosis was built. */
+  evidenceFiles?: Partial<Record<'har' | 'netlog', import('../../contexts/fileIdentity').FileIdentity>>;
   id: string;
   source: DiagnosticSource;
   category: DiagnosticCategory;
@@ -120,6 +129,8 @@ export interface DiagnosticCard {
 
 /** 采集质量检查结果 */
 export interface CollectionQuality {
+  coverage?: import('../../parsers/shared/fileQuality').QualityScanFacts;
+  sourceCoverage?: Partial<Record<'har' | 'netlog', import('../../parsers/shared/fileQuality').QualityScanFacts>>;
   source: DiagnosticSource;
   isDiagnosable: boolean;
   /** Missing records prevent absence/recovery claims about the whole capture. */

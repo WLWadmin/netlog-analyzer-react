@@ -73,6 +73,24 @@ it('shows known durations without inventing subsequent positions or response sta
   expect(getHarWaterfallSegments(entry)).toEqual([]);
 });
 
+it('keeps durations but suppresses all positions after an unknown optional predecessor', () => {
+  const entry = request({ send: 10, wait: 70, receive: 20 });
+  const normalized = normalizeHarTiming(entry);
+  expect(normalized.positionsComplete).toBe(false);
+  expect(normalized.phases.find(phase => phase.key === 'send')).toMatchObject({ durationMs: 10, positionAvailable: false });
+  expect(normalized.phases.find(phase => phase.key === 'wait')).toMatchObject({ durationMs: 70, positionAvailable: false });
+  expect(getHarWaterfallSegments(entry)).toEqual([]);
+});
+
+it('treats optional -1 phases as not applicable rather than an unknown gap', () => {
+  const entry = request({ blocked: -1, dns: -1, connect: -1, ssl: -1, send: 10, wait: 70, receive: 20 });
+  const normalized = normalizeHarTiming(entry);
+  expect(normalized.positionsComplete).toBe(true);
+  expect(normalized.phases.find(phase => phase.key === 'send')).toMatchObject({ durationMs: 10, positionAvailable: true, startOffsetMs: 0 });
+  expect(normalized.phases.find(phase => phase.key === 'wait')).toMatchObject({ durationMs: 70, positionAvailable: true, startOffsetMs: 10 });
+  expect(getHarWaterfallSegments(entry).map(segment => segment.key)).toEqual(['send', 'wait', 'receive']);
+});
+
 it('does not put missing total time on a timeline as zero milliseconds', () => {
   const entry = request({ send: 0, wait: 0, receive: 0 }, undefined);
   // Omit the field explicitly, since the helper has a default time.

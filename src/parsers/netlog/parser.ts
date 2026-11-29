@@ -1,3 +1,4 @@
+import { capturedOSFromMetadata, type CapturedOS } from './capturedOS';
 import { EVENT_TYPES, SOURCE_TYPES, PHASE, getNetErrorDescription, isHttp2Goaway } from './constants';
 import { classifySslIssueCategory } from './errorClassifier';
 import { truncateUrl } from '../../utils/format';
@@ -8,7 +9,8 @@ import {
 } from '../shared/rootFormatGuard';
 import { hashStableValue, netlogEventIdentity } from './stableFingerprint';
 import { createRequestAccumulator } from './requestAccumulator';
-import { checkNetlogEvent, createFileQualityCollector, fatalFileQuality, FileQualityError } from '../shared/fileQuality';
+import { fatalFileQuality, FileQualityError, readNetlogTime } from '../shared/fileQuality';
+import { createNetlogEventQuality } from './eventQuality';
 import type { RequestOutcomeEvidence } from './requestOutcome';
 import {
   buildCleanAssessmentIssue,
@@ -22,6 +24,7 @@ import {
 } from './diagnosticRules';
 
 export interface ParsedEvent {
+  originalEventId?: number;
   time: number;
   type: number;
   typeName: string;
@@ -38,6 +41,7 @@ export interface ParsedEvent {
 export interface URLRequest {
   id: number;
   outcome?: RequestOutcomeEvidence;
+  evidenceLimitations?: string[];
   url: string;
   method: string;
   startTime: number;
@@ -89,6 +93,8 @@ export interface ProxyInfo {
 
 export interface FailedDomain {
   domain: string;
+  /** Counted request failures with known Source identities, for Combined coverage. */
+  failureSources?: { sourceId: number; errorCode: number }[];
   urls: string[];
   errors: { code: number; desc: string; time: number }[];
   errorCodes: number[];
@@ -215,6 +221,7 @@ export interface AnalysisResult {
   diagnosticContextIndex?: NetlogDiagnosticContextIndex;
   proxyInfo: ProxyInfo;
   failedDomains: FailedDomain[];
+  capturedOS?: CapturedOS;
   systemInfo: {
     os: string | null;
     browser: string | null;
@@ -284,11 +291,11 @@ export function parseLog(
   };
 
   const events = netlogEventsFromRoot(logData);
-  if (!events?.length) throw new FileQualityError(fatalFileQuality('netlog', 'structure').qualityReport, '未找到有效的网络事件数据');
+  if (!events) throw new FileQualityError(fatalFileQuality('netlog', 'structure').qualityReport, '未找到有效的网络事件数据');
 
   const constants = logData.constants || {};
-  const timeTickOffset = Number(constants.timeTickOffset);
-  if (Number.isFinite(timeTickOffset)) {
+  const timeTickOffset = readNetlogTime(constants.timeTickOffset);
+  if (timeTickOffset !== undefined) {
     result.timeTickOffset = timeTickOffset;
     result.netlogClockContext = {
       kind: 'time-tick-offset',
@@ -323,6 +330,8 @@ export function parseLog(
     }
   }
 
+  result.capturedOS = capturedOSFromMetadata(logData);
+
   // System info
   if (logData.systemInfo) {
     result.systemInfo.os = logData.systemInfo.os || logData.systemInfo.operating_system;
@@ -353,12 +362,10 @@ export function parseLog(
 
   let processedEventCount = 0;
   let lastProgressAt = 0;
-  const quality = createFileQualityCollector('netlog');
+  const quality = createNetlogEventQuality();
   const eventRoot = Array.isArray(logData) ? '$' : Array.isArray(logData.events) ? '$.events' : '$.logEvents';
   for (const [eventIndex, evt] of events.entries()) {
-    if (!checkNetlogEvent(quality, evt, eventIndex, eventRoot)) {
-      throw new FileQualityError(quality.finish('partial'), `NetLog events[${eventIndex}] 缺少 source、type 或 time，或关键字段值无效`);
-    }
+    if (!quality.accept(evt, eventIndex, eventRoot)) continue;
     const sourceType = typeof evt.source?.type === 'number'
       ? evt.source.type
       : typeof evt.source_type === 'number' ? evt.source_type : 0;
@@ -372,6 +379,7 @@ export function parseLog(
       : {};
 
     const parsed: ParsedEvent = {
+      originalEventId: eventIndex,
       time: Number(evt.time),
       type: evt.type,
       typeName: eventNames[evt.type] || EVENT_TYPES[evt.type] || ("UNKNOWN_" + evt.type),
@@ -412,6 +420,7 @@ export function parseLog(
   const requestOutput = requestAccumulator.finish();
   result.urlRequests = requestOutput.requests;
   result.connectionFailures = requestOutput.connectionFailures;
+  quality.restrict(result);
   result.protocols = countRequestProtocols(result.urlRequests);
 
   for (const evt of parsedEvents) {
@@ -438,6 +447,9 @@ export function parseLog(
     result.diagnosticContextEvents = buildDiagnosticContextEvents(result);
 
   result.qualityReport = quality.finish();
+  quality.restrict(result);
+  result.totalEvents = events.length;
+  if (result.timeRange.start === Infinity) result.timeRange.start = 0;
   return { events: parsedEvents, result };
 }
 
@@ -1323,7 +1335,7 @@ export function countRequestProtocols(requests: URLRequest[]): Record<string, nu
 }
 
 export function extractFailedDomains(r: AnalysisResult) {
-  const domainMap = new Map<string, FailedDomain>();
+  const domainMap = new Map<string, FailedDomain & Required<Pick<FailedDomain, 'failureSources'>>>();
   const requestIdsWithError = new Set<number>();
 
   // Failed-domain counts describe failures, not all requests to the same domain.
@@ -1336,6 +1348,7 @@ export function extractFailedDomains(r: AnalysisResult) {
       if (!domainMap.has(domain)) {
         domainMap.set(domain, {
           domain,
+          failureSources: [],
           urls: [],
           errors: [],
           errorCodes: [],
@@ -1364,6 +1377,7 @@ export function extractFailedDomains(r: AnalysisResult) {
       }
 
       const errCode = req.error;
+      entry.failureSources.push({ sourceId: req.id, errorCode: errCode });
       const errDesc = req.errorDesc || getNetErrorDescription(errCode);
       entry.errors.push({
         code: errCode,
@@ -1388,6 +1402,7 @@ export function extractFailedDomains(r: AnalysisResult) {
       if (!domainMap.has(domain)) {
         domainMap.set(domain, {
           domain,
+          failureSources: fail.requestId === undefined ? [] : [{ sourceId: fail.requestId, errorCode: fail.error }],
           urls: [fail.url],
           errors: [{
             code: fail.error,
@@ -1404,6 +1419,7 @@ export function extractFailedDomains(r: AnalysisResult) {
         });
       } else {
         const entry = domainMap.get(domain)!;
+        if (fail.requestId !== undefined) entry.failureSources.push({ sourceId: fail.requestId, errorCode: fail.error });
         entry.urls.push(fail.url);
         entry.errors.push({
           code: fail.error,

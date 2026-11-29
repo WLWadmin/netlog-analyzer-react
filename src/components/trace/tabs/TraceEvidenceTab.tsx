@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo } from 'react';
 import type { TraceContextFacts } from '../../../parsers/trace/types';
 import { useNavigation } from '../../../contexts/NavigationContext';
+import { useFileViewState } from '../../../contexts/useFileViewState';
 import { traceEvidenceDomId } from '../traceDiagnosisViewModel';
 import { buildEvidenceFactsViewModel } from '../traceFactsViewModel';
 import { useTraceTargetNavigation } from '../useTraceTargetNavigation';
@@ -18,8 +19,8 @@ const TraceEvidenceTab: React.FC<{
 }> = ({ context, onReturnToConclusion }) => {
   const { evidence } = context;
   const { intent } = useNavigation();
-  const [visibleLimit, setVisibleLimit] = useState(EVIDENCE_PAGE_SIZE);
-  const [pinnedEvidenceId, setPinnedEvidenceId] = useState<string>();
+  const [visibleLimit, setVisibleLimit] = useFileViewState(context, 'trace-evidence', 'visibleLimit', EVIDENCE_PAGE_SIZE);
+  const [pinnedEvidenceId, setPinnedEvidenceId] = useFileViewState<string | undefined>(context, 'trace-evidence', 'pinnedEvidenceId', undefined);
   const targetEvidenceId = intent?.fileType === 'trace'
     && intent.tab === 'evidence'
     && intent.scrollTo?.type === 'evidence'
@@ -28,7 +29,7 @@ const TraceEvidenceTab: React.FC<{
 
   useEffect(() => {
     if (targetEvidenceId) setPinnedEvidenceId(targetEvidenceId);
-  }, [targetEvidenceId]);
+  }, [targetEvidenceId, setPinnedEvidenceId]);
 
   const activeTargetId = targetEvidenceId ?? pinnedEvidenceId;
   const target = useMemo(

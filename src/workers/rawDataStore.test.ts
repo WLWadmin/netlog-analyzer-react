@@ -6,6 +6,35 @@ function createDeterministicIds() {
 }
 
 describe('rawDataStore', () => {
+  it('atomically replaces only the specified protected slot with a fresh reference at full capacity', () => {
+    const store = createRawDataStore({ maxItems: 2, createId: createDeterministicIds() });
+    const a = store.keep('har', { marker: 'old' }, true);
+    const c = store.keep('netlog', { marker: 'other' }, true);
+    const candidate = store.reserveId('har');
+    expect(store.size()).toBe(2);
+    expect(() => store.get(candidate)).toThrow();
+    expect(() => store.replace('missing', candidate, { marker: 'new' })).toThrow();
+    expect(store.get(a)).toEqual({ marker: 'old' });
+    store.replace(a, candidate, { marker: 'new' });
+    expect(store.size()).toBe(2);
+    expect(() => store.get(a)).toThrow();
+    expect(store.get(candidate)).toEqual({ marker: 'new' });
+    expect(store.get(c)).toEqual({ marker: 'other' });
+    expect(store.release(a)).toBe(false);
+    expect(store.get(candidate)).toEqual({ marker: 'new' });
+  });
+  it('does not evict live file owners; releases only the target and preserves the existing budget', () => {
+    const store = createRawDataStore({ maxItems: 2, createId: createDeterministicIds() });
+    const a = store.keep('netlog', { events: [{ id: 0 }] }, true);
+    const b = store.keep('har', { entries: [{ id: 0 }] }, true);
+    expect(() => store.keep('netlog', {}, true)).toThrow('resource-stop');
+    expect(store.get(a)).toEqual({ events: [{ id: 0 }] });
+    expect(store.get(b)).toEqual({ entries: [{ id: 0 }] });
+    store.release(b);
+    store.keep('har', {}, true);
+    expect(store.get(a)).toEqual({ events: [{ id: 0 }] });
+    expect(store.size()).toBe(2);
+  });
   it('超过 maxItems 后淘汰最旧项', () => {
     const store = createRawDataStore({ maxItems: 2, createId: createDeterministicIds() });
 

@@ -14,8 +14,10 @@ import {
 } from './useAnalysisIntake';
 import { ReadableStream as NodeReadableStream } from 'stream/web';
 import { cancelActiveAnalysisWorkerTasks } from '../workers/analysisWorkerRegistry';
+import { cancelActiveTraceWorkerTask, replaceActiveTraceWorkerTask } from '../workers/traceWorkerRegistry';
 
 jest.mock('../workers/analysisWorkerRegistry', () => ({
+  beginAnalysisWorkerTask: jest.fn(),
   cancelActiveAnalysisWorkerTasks: jest.fn(),
 }));
 
@@ -297,6 +299,33 @@ describe('useAnalysisIntake', () => {
     await waitFor(() => expect(result.current.state.status).toBe('idle'));
     expect(onResult).not.toHaveBeenCalled();
     expect(cancelActiveAnalysisWorkerTasksMock).toHaveBeenCalledTimes(1);
+    expect(cancelActiveAnalysisWorkerTasksMock).toHaveBeenCalledWith('task-1');
+  });
+
+  it('direct prepare replaces only its own Trace intake; unmount preserves another owner', async () => {
+    const registry = new FileFormatRegistry([
+      adapter('har@1', 'definite-match', jest.fn().mockResolvedValue({ kind: 'trace' })),
+    ]);
+    const { result, unmount } = renderHook(() => useAnalysisIntake({ registry }));
+    const first = { promise: new Promise<never>(() => undefined), cancel: jest.fn() };
+    const next = { promise: new Promise<never>(() => undefined), cancel: jest.fn() };
+    const other = { promise: new Promise<never>(() => undefined), cancel: jest.fn() };
+    try {
+      await act(async () => { await result.current.prepare(input('trace-1')); });
+      replaceActiveTraceWorkerTask(first, 'file-A', 'trace-1');
+      replaceActiveTraceWorkerTask(other, 'file-B', 'trace-other');
+      await act(async () => { await result.current.prepare(input('trace-2')); });
+      expect(first.cancel).toHaveBeenCalledTimes(1);
+      expect(other.cancel).not.toHaveBeenCalled();
+      replaceActiveTraceWorkerTask(next, 'file-A', 'trace-2');
+      unmount();
+      expect(next.cancel).toHaveBeenCalledTimes(1);
+      expect(other.cancel).not.toHaveBeenCalled();
+    } finally {
+      unmount();
+      cancelActiveTraceWorkerTask('file-A');
+      cancelActiveTraceWorkerTask('file-B');
+    }
   });
 
   it('cancels an untransferred large-file stream when intake is cancelled', async () => {

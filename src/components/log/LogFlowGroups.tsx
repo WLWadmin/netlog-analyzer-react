@@ -14,19 +14,33 @@ import { MAX_GROUP_ENTRY_PREVIEW, LOG_FLOW_INITIAL_COUNT, LOG_FLOW_LOAD_STEP, SE
 import useLoadMore from '../../hooks/useLoadMore';
 import HighlightedText from './HighlightedText';
 import LogRawContextModal from './LogRawContextModal';
+import { useNavigation } from '../../contexts/NavigationContext';
+import { useFileViewState } from '../../contexts/useFileViewState';
+import { getFileIdentity, sameFileIdentity } from '../../contexts/fileIdentity';
 
 interface LogFlowGroupsProps {
   groups: LogFlowGroup[];
   allEntries: LogEntry[];
   filterErrorOnly?: boolean;
+  view?: string;
+  active?: boolean;
+  onOpenGroup?: (groupId: string) => void;
+  onLocateEntry?: (entryId: string) => void;
 }
 
 type SortMode = 'default' | 'errorFirst' | 'slowest' | 'mostRequests';
 
 type StatusFilter = 'all' | 'success' | 'error';
 
-const LogFlowGroups: React.FC<LogFlowGroupsProps> = ({ groups, allEntries, filterErrorOnly }) => {
-  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+const LogFlowGroups: React.FC<LogFlowGroupsProps> = ({
+  groups, allEntries, filterErrorOnly, view = 'log-flows', active = true, onOpenGroup, onLocateEntry,
+}) => {
+  const [expandedGroups, setExpandedGroups] = useFileViewState<string[]>(allEntries, view, 'expandedGroups', []);
+  const [stepLimits, setStepLimits] = useFileViewState<Record<string, number>>(allEntries, view, 'stepLimits', {});
+  const [focusedGroupId, setFocusedGroupId] = useFileViewState<string | null>(allEntries, view, 'focusedGroupId', null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const { intent, consumeIntent } = useNavigation();
+  const [navigationError, setNavigationError] = useState('');
   const [showDetailEntry, setShowDetailEntry] = useState<string | null>(null);
   const [sortMode, setSortMode] = useState<SortMode>('default');
   const [keyword, setKeyword] = useState('');
@@ -36,6 +50,33 @@ const LogFlowGroups: React.FC<LogFlowGroupsProps> = ({ groups, allEntries, filte
   const [status, setStatus] = useState<StatusFilter>('all');
   const [contextEntryId, setContextEntryId] = useState<string | null>(null);
   const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    if (!active || view !== 'log-flows' || intent?.fileType !== 'log' || intent.tab !== 'flows'
+      || intent.restoring || intent.scrollTo?.type !== 'group'
+      || (intent.targetFile && !sameFileIdentity(intent.targetFile, getFileIdentity(allEntries)))) return;
+    const id = String(intent.scrollTo.id);
+    if (!groups.some(group => group.id === id)) {
+      setNavigationError('当前文件未找到对应流程，请返回原位置重新定位。');
+      consumeIntent(intent.id);
+      return;
+    }
+    setNavigationError('');
+    setFocusedGroupId(id);
+    setExpandedGroups(previous => previous.includes(id) ? previous : [...previous, id]);
+  }, [active, view, intent, allEntries, groups, consumeIntent, setFocusedGroupId, setExpandedGroups]);
+  useEffect(() => {
+    if (!active || view !== 'log-flows' || !focusedGroupId || intent?.fileType !== 'log'
+      || intent.tab !== 'flows' || intent.restoring || intent.scrollTo?.type !== 'group'
+      || intent.scrollTo.id !== focusedGroupId
+      || (intent.targetFile && !sameFileIdentity(intent.targetFile, getFileIdentity(allEntries)))) return;
+    const target = Array.from(rootRef.current?.querySelectorAll<HTMLElement>('[data-log-group-id]') ?? [])
+      .find(node => node.dataset.logGroupId === focusedGroupId);
+    if (target) {
+      target.scrollIntoView({ block: 'nearest' });
+      target.querySelector<HTMLButtonElement>('.log-flow-group-header')?.focus({ preventScroll: true });
+      consumeIntent(intent.id);
+    }
+  }, [active, view, focusedGroupId, intent, allEntries, consumeIntent]);
 
   useEffect(() => {
     if (debounceTimer.current) clearTimeout(debounceTimer.current);
@@ -130,13 +171,14 @@ const LogFlowGroups: React.FC<LogFlowGroupsProps> = ({ groups, allEntries, filte
   });
 
   const toggleGroup = (groupId: string) => {
-    setExpandedGroups(prev => {
-      const next = new Set(prev);
-      if (next.has(groupId)) next.delete(groupId);
-      else next.add(groupId);
-      return next;
-    });
+    setExpandedGroups(previous => previous.includes(groupId)
+      ? previous.filter(id => id !== groupId) : [...previous, groupId]);
   };
+  const focusedGroup = groups.find(group => group.id === focusedGroupId);
+  // A focused full flow is separate from the unchanged search/filter result.
+  const listedGroups = focusedGroup
+    ? [focusedGroup, ...visibleGroups.filter(group => group.id !== focusedGroup.id)]
+    : visibleGroups;
 
 
 
@@ -144,7 +186,7 @@ const LogFlowGroups: React.FC<LogFlowGroupsProps> = ({ groups, allEntries, filte
     const isError = entry.status === 'Error';
 
     return (
-      <div key={entry.id} className="log-flow-step">
+      <div key={entry.id} className="log-flow-step" data-log-entry-id={entry.id}>
         <div className="log-flow-step-main">
           <span className={`log-flow-step-icon${isError ? ' log-flow-step-icon--error' : ''}`}>
             {isError ? <CloseCircleOutlined /> : <CheckCircleOutlined />}
@@ -155,6 +197,7 @@ const LogFlowGroups: React.FC<LogFlowGroupsProps> = ({ groups, allEntries, filte
           <code style={{ fontSize: 11, color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
             {entry.id}
           </code>
+          {entry.lineNumber && <span className="log-flow-step-duration">第 {entry.lineNumber} 行</span>}
           <Tag className="log-flow-step-method" color={isError ? 'error' : 'success'}>
             {entry.method}
           </Tag>
@@ -174,7 +217,7 @@ const LogFlowGroups: React.FC<LogFlowGroupsProps> = ({ groups, allEntries, filte
               setContextEntryId(entry.id);
             }}
           >
-            <FileTextOutlined /> 上下文
+            <FileTextOutlined aria-hidden /> 上下文
           </button>
           <button
             className="log-flow-step-detail-btn"
@@ -183,8 +226,13 @@ const LogFlowGroups: React.FC<LogFlowGroupsProps> = ({ groups, allEntries, filte
               setShowDetailEntry(showDetailEntry === entry.id ? null : entry.id);
             }}
           >
-            <FileTextOutlined /> 详情
+            <FileTextOutlined aria-hidden /> 详情
           </button>
+          {onLocateEntry && (
+            <button type="button" className="log-flow-step-detail-btn" onClick={() => onLocateEntry(entry.id)}>
+              定位原日志
+            </button>
+          )}
         </div>
 
         {showDetailEntry === entry.id && (
@@ -225,10 +273,17 @@ const LogFlowGroups: React.FC<LogFlowGroupsProps> = ({ groups, allEntries, filte
   };
 
   return (
-    <div className="log-flow-groups">
+    <div className="log-flow-groups" ref={rootRef}>
+      {navigationError && <p role="alert">{navigationError}</p>}
+      {focusedGroup && (
+        <p className="log-evidence-association" role="status">
+          已定位完整流程 {focusedGroup.id} · {focusedGroup.entries.length} 条；下方筛选条件保留。
+        </p>
+      )}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 12, flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <Input
+            aria-label="搜索 Go 操作流程"
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
             placeholder="搜索（URL / 名称 / 原始行）"
@@ -237,6 +292,7 @@ const LogFlowGroups: React.FC<LogFlowGroupsProps> = ({ groups, allEntries, filte
             style={{ width: 260 }}
           />
           <Select
+            aria-label="按 Worker 筛选 Go 流程"
             value={worker}
             onChange={setWorker}
             size="small"
@@ -247,6 +303,7 @@ const LogFlowGroups: React.FC<LogFlowGroupsProps> = ({ groups, allEntries, filte
             ]}
           />
           <Select
+            aria-label="按日志级别筛选 Go 流程"
             value={level}
             onChange={setLevel}
             size="small"
@@ -257,6 +314,7 @@ const LogFlowGroups: React.FC<LogFlowGroupsProps> = ({ groups, allEntries, filte
             ]}
           />
           <Select
+            aria-label="按请求状态筛选 Go 流程"
             value={status}
             onChange={(v) => setStatus(v as StatusFilter)}
             size="small"
@@ -281,6 +339,7 @@ const LogFlowGroups: React.FC<LogFlowGroupsProps> = ({ groups, allEntries, filte
         </div>
 
         <Select
+          aria-label="Go 流程排序"
           value={sortMode}
           onChange={setSortMode}
           style={{ width: 160 }}
@@ -293,15 +352,20 @@ const LogFlowGroups: React.FC<LogFlowGroupsProps> = ({ groups, allEntries, filte
           ]}
         />
       </div>
-      {visibleGroups.map((group) => {
-        const isExpanded = expandedGroups.has(group.id);
+      {listedGroups.map((group) => {
+        const isExpanded = expandedGroups.includes(group.id);
+        const stepLimit = stepLimits[group.id] ?? MAX_GROUP_ENTRY_PREVIEW;
 
         return (
           <div
             key={group.id}
+            data-log-group-id={group.id}
+            data-focused={group.id === focusedGroupId}
             className={`log-flow-group${group.hasError ? ' log-flow-group--error' : ''}${isExpanded ? ' log-flow-group--expanded' : ''}`}
           >
-            <div className="log-flow-group-header" onClick={() => toggleGroup(group.id)}>
+            <button type="button" className="log-flow-group-header" onClick={() => toggleGroup(group.id)}
+              aria-label={`${isExpanded ? '收起' : '展开'}流程 ${group.id}`}
+              aria-expanded={isExpanded} aria-controls={`log-flow-body-${view}-${group.id}`}>
               <div className="log-flow-group-header-left">
                 <span className="log-flow-group-time">
                   {group.startTime}
@@ -319,7 +383,7 @@ const LogFlowGroups: React.FC<LogFlowGroupsProps> = ({ groups, allEntries, filte
                 </div>
                 {(debouncedKeyword || worker !== 'all' || level !== 'all' || status !== 'all') && (
                   <Tag style={{ margin: 0 }} color="blue">
-                    匹配 {group.entries.length} 条
+                    {group.id === focusedGroupId ? '完整' : '匹配'} {group.entries.length} 条
                   </Tag>
                 )}
                 {group.hasError && (
@@ -334,16 +398,22 @@ const LogFlowGroups: React.FC<LogFlowGroupsProps> = ({ groups, allEntries, filte
                   {isExpanded ? <DownOutlined /> : <RightOutlined />}
                 </span>
               </div>
-            </div>
+            </button>
+            {onOpenGroup && (
+              <Button size="small" type="link" onClick={() => onOpenGroup(group.id)}>查看完整流程</Button>
+            )}
 
             {isExpanded && (
-              <div className="log-flow-group-body">
+              <div className="log-flow-group-body" id={`log-flow-body-${view}-${group.id}`}>
                 <div className="log-flow-group-steps">
-                  {group.entries.slice(0, MAX_GROUP_ENTRY_PREVIEW).map((entry) => renderStep(entry))}
+                  {group.entries.slice(0, stepLimit).map((entry) => renderStep(entry))}
                 </div>
-                {group.entries.length > MAX_GROUP_ENTRY_PREVIEW && (
+                {group.entries.length > stepLimit && (
                   <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '8px 0 0 0', textAlign: 'center' }}>
-                    该流程共 {group.entries.length} 条记录，仅展示前 {MAX_GROUP_ENTRY_PREVIEW} 条
+                    该流程共 {group.entries.length} 条记录，已展示 {stepLimit} 条
+                    <Button size="small" onClick={() => setStepLimits(previous => ({
+                      ...previous, [group.id]: Math.min(stepLimit + MAX_GROUP_ENTRY_PREVIEW, group.entries.length),
+                    }))}>继续显示 {Math.min(MAX_GROUP_ENTRY_PREVIEW, group.entries.length - stepLimit)} 条流程记录</Button>
                   </div>
                 )}
               </div>
@@ -399,6 +469,12 @@ const LogFlowGroups: React.FC<LogFlowGroupsProps> = ({ groups, allEntries, filte
           box-shadow: 0 2px 12px rgba(0,0,0,0.04);
         }
         .log-flow-group-header {
+          width: 100%;
+          border: 0;
+          background: transparent;
+          color: inherit;
+          font: inherit;
+          text-align: left;
           padding: 12px 18px;
           display: flex;
           flex-wrap: wrap;

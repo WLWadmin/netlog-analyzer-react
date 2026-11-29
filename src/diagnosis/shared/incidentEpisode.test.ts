@@ -16,7 +16,7 @@ function card(overrides: Partial<DiagnosticCard> & { id: string; category: Diagn
   const requestId = Number(overrides.id.match(/\d+/)?.[0] || 1);
   const base: DiagnosticCard = {
     id: overrides.id,
-    source: 'combined',
+    source: 'har',
     category: overrides.category,
     severity: 'critical',
     confidence: 'high',
@@ -26,6 +26,9 @@ function card(overrides: Partial<DiagnosticCard> & { id: string; category: Diagn
     evidence: [ev('请求', `#${requestId} ${overrides.domain || 'api.example.test'}`, overrides.startMs, overrides.endMs)],
     actions: [],
     relatedRequestIds: [requestId],
+    ...(overrides.startMs !== undefined ? {
+      timeRange: { startMs: overrides.startMs, endMs: overrides.endMs ?? overrides.startMs, clock: 'epoch' as const },
+    } : {}),
   };
   return { ...base, ...overrides };
 }
@@ -36,6 +39,9 @@ describe('incidentEpisode', () => {
       card({ id: 'har-1', source: 'har', category: 'dns', startMs: 1000, endMs: 1200, relatedRequestIds: [1, 2] }),
       card({ id: 'netlog-3', source: 'netlog', category: 'dns', startMs: 1000, endMs: 1200, relatedRequestIds: [3, 4] }),
     ];
+    cards.forEach(item => {
+      item.evidence.push({ label: '共同解析 source', value: 'source#9', source: 'netlog', sourceIds: [9] });
+    });
     const [episode] = buildIncidentEpisodes(cards);
     expect(episode.impactScope).toMatchObject({ affectedRequestCount: 2, requestCountIsLowerBound: true });
     expect(episode.affectedRequestCount).toBe(2);
@@ -46,8 +52,8 @@ describe('incidentEpisode', () => {
 
   it('merges continuous failures into one episode', () => {
     const episodes = buildIncidentEpisodes([
-      card({ id: 'dns-1', category: 'dns', startMs: 1000, endMs: 1200, domain: 'a.example.test' }),
-      card({ id: 'dns-2', category: 'dns', startMs: 5000, endMs: 5200, domain: 'a.example.test' }),
+      card({ id: 'dns-1', category: 'dns', startMs: 1000, endMs: 1200, domain: 'a.example.test', relatedSourceIds: [9] }),
+      card({ id: 'dns-2', category: 'dns', startMs: 5000, endMs: 5200, domain: 'a.example.test', relatedSourceIds: [9] }),
     ]);
 
     expect(episodes).toHaveLength(1);
@@ -68,6 +74,8 @@ describe('incidentEpisode', () => {
     second.evidence[0].detail = undefined;
     first.timeRange = { startMs: 1000, endMs: 1200, clock: 'epoch' };
     second.timeRange = { startMs: 5000, endMs: 5200, clock: 'epoch' };
+    first.relatedSourceIds = [9];
+    second.relatedSourceIds = [9];
 
     const episodes = buildIncidentEpisodes([first, second]);
 
@@ -95,13 +103,31 @@ describe('incidentEpisode', () => {
     expect(episodes).toHaveLength(2);
   });
 
+  it.each([undefined, 'unknown'] as const)('does not merge shared objects when the clock is %s', clock => {
+    const cards = [1, 2].map(id => card({
+      id: `dns-${id}`, category: 'dns', relatedSourceIds: [9],
+      timeRange: { startMs: 1000, endMs: 1200, clock: 'epoch' },
+    }));
+    cards.forEach(item => {
+      if (item.timeRange) {
+        // @ts-expect-error Exercise a legacy/untrusted clock before it is accepted.
+        item.timeRange.clock = clock;
+      }
+    });
+    const episodes = buildIncidentEpisodes(cards);
+    expect(episodes).toHaveLength(2);
+    episodes.forEach(episode => expect(episode.timeComparable).toBe(false));
+  });
+
   it('detects recovered when success evidence appears after failures', () => {
     const episodes = buildIncidentEpisodes([
       {
         ...card({ id: 'connect-1', category: 'connect', startMs: 1000, endMs: 1400 }),
         evidence: [
-          ev('失败请求', '#1 api.example.test', 1000, 1400),
-          { label: '恢复成功', value: 'status=200 api.example.test', source: 'har', requestIds: [2], detail: 'startMs=1800; endMs=1900' },
+          { ...ev('失败请求', '#1 api.example.test', 1000, 1400), fieldPath: 'response.status',
+            terminalObservation: { state: 'failed', timeMs: 1400, clock: 'epoch', objectKey: 'capture:request:1' } },
+          { label: '恢复成功', value: 'status=200 api.example.test', source: 'har', requestIds: [1], fieldPath: 'response.status',
+            terminalObservation: { state: 'succeeded', timeMs: 1800, clock: 'epoch', objectKey: 'capture:request:1' } },
         ],
         relatedRequestIds: [1, 2],
       },
@@ -122,6 +148,34 @@ describe('incidentEpisode', () => {
     }], { dataIncomplete: true });
     expect(episodes[0].state).toBe('unknown');
     expect(episodes[0].recoveredAtMs).toBeUndefined();
+  });
+
+  it('keeps unrelated same-domain failures and proxy cards separate', () => {
+    for (const category of ['dns', 'proxy'] as const) {
+      expect(buildIncidentEpisodes([
+        card({ id: 'one-1', category, startMs: 1000, endMs: 1200 }),
+        card({ id: 'two-2', category, startMs: 1300, endMs: 1400 }),
+      ])).toHaveLength(2);
+    }
+  });
+
+  it('does not interpret prose or severity as a terminal observation', () => {
+    const [episode] = buildIncidentEpisodes([{
+      ...card({ id: 'one-1', category: 'connect' }),
+      evidence: [ev('恢复成功', '#1 status=200', 1000, 2000)],
+    }]);
+    expect(episode.state).toBe('unknown');
+    expect(episode.timeComparable).toBe(false);
+  });
+
+  it('does not recover another object or a failure after the apparent success', () => {
+    const failure: DiagnosticEvidence = { ...ev('失败', '#1'), fieldPath: 'response.status',
+      terminalObservation: { state: 'failed', timeMs: 2000, clock: 'epoch', objectKey: 'capture:1' } };
+    const success: DiagnosticEvidence = { ...ev('成功', '#2'), fieldPath: 'response.status',
+      terminalObservation: { state: 'succeeded', timeMs: 3000, clock: 'epoch', objectKey: 'capture:2' } };
+    expect(buildIncidentEpisodes([card({ id: 'one-1', category: 'connect', evidence: [failure, success] })])[0].state).toBe('unknown');
+    success.terminalObservation = { state: 'succeeded', timeMs: 1000, clock: 'epoch', objectKey: 'capture:1' };
+    expect(buildIncidentEpisodes([card({ id: 'one-1', category: 'connect', evidence: [failure, success] })])[0].state).toBe('unknown');
   });
 
   it('does not promote one mild slow request into global episode', () => {

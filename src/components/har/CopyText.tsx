@@ -76,7 +76,16 @@ const CopyText: React.FC<CopyTextProps> = ({ text, label, mono = true, emptyText
       {hasValue && (
         <Tooltip title={copied ? '已复制' : '复制'}>
           <span
-            onClick={handleCopy}
+            role="button"
+            tabIndex={0}
+            aria-label={`复制${label || '内容'}`}
+            onClick={event => { event.stopPropagation(); void handleCopy(); }}
+            onKeyDown={event => {
+              if (event.key !== 'Enter' && event.key !== ' ') return;
+              event.preventDefault();
+              event.stopPropagation();
+              void handleCopy();
+            }}
             style={{
               cursor: 'pointer',
               color: copied ? 'var(--accent-green)' : 'var(--accent-blue)',

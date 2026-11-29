@@ -4,6 +4,7 @@
  */
 
 import { formatBytes, formatHarTime, getHarResponseStatus } from '../../harParser';
+import { getFileIdentity } from '../../contexts/fileIdentity';
 import { getHarSpanCoveredRequestCount, getHarKnownDurationMs } from './harTimingCompleteness';
 import { HAR_RECOVERY_LIMITATION } from '../../utils/harRepair';
 import type { HarAnalysisResult, HarRequestEntry } from '../../harParser';
@@ -1176,10 +1177,9 @@ export function harDiagnosisToCards(
   const { serverTimingSlow } = HAR_DIAG_THRESHOLDS;
   const entriesWithServerTiming = entries.filter(e => e.serverTiming && e.serverTiming.length > 0);
   if (entriesWithServerTiming.length > 0) {
-    const slowServerTimings = entriesWithServerTiming.filter(e => {
-      const totalDur = e.serverTiming.reduce((s, st) => s + (st.dur || 0), 0);
-      return totalDur > serverTimingSlow;
-    });
+    const slowServerTimings = entriesWithServerTiming.filter(e => e.serverTiming.some(
+      st => typeof st.dur === 'number' && Number.isFinite(st.dur) && st.dur > serverTimingSlow,
+    ));
     if (slowServerTimings.length > 0) {
       cards.push({
         id: generateId('har-stiming', 0),
@@ -1188,7 +1188,7 @@ export function harDiagnosisToCards(
         severity: 'info',
         confidence: 'medium',
         title: `Server-Timing 自报耗时异常提示 (${slowServerTimings.length} 个)`,
-        conclusion: `${slowServerTimings.length} 个请求的 Server-Timing 自报指标合计超过 ${serverTimingSlow}ms，需结合同次服务端日志核验具体阶段`,
+        conclusion: `${slowServerTimings.length} 个请求至少有一项 Server-Timing 自报指标超过 ${serverTimingSlow}ms，需结合同次服务端日志核验具体阶段`,
         scope: buildScope(slowServerTimings.length, undefined, 'server-side'),
         relatedRequestIds: slowServerTimings.map(entry => entry.id),
         evidence: slowServerTimings.slice(0, 5).map((e, i) => ({
@@ -1206,6 +1206,7 @@ export function harDiagnosisToCards(
         ],
         limitations: [
           'Server-Timing 依赖服务端主动返回，如果服务端未配置则无法获取',
+          '不同指标可能嵌套或并行，不能相加为服务端总耗时',
           '指标名称和持续时间由服务端定义，不能单独确认内部组件、责任方或根因',
         ],
       });
@@ -1379,7 +1380,7 @@ export function harDiagnosisToCards(
   const severityOrder = { critical: 0, warning: 1, info: 2 };
   enrichedCards.sort((a, b) => severityOrder[a.severity] - severityOrder[b.severity]);
 
-  return enrichedCards;
+  return enrichedCards.map(card => ({ ...card, evidenceFiles: { har: getFileIdentity(harResult) } }));
 }
 
 // ========== 采集质量检测 ==========
@@ -1473,7 +1474,10 @@ export function checkHarQuality(result: HarAnalysisResult): CollectionQuality {
 
   return {
     source: 'har',
-    ...(result.repairInfo?.repaired ? { dataIncomplete: true } : {}),
+    ...(result.qualityReport?.assessment
+      ? { coverage: result.qualityReport.assessment.facts, dataIncomplete: result.qualityReport.assessment.availability === 'partial'
+        || result.qualityReport.assessment.availability === 'unavailable' }
+      : result.repairInfo?.repaired ? { dataIncomplete: true } : {}),
     isDiagnosable: result.totalRequests >= 3,
     issues,
     missingFields: missingFields.length > 0 ? missingFields : undefined,

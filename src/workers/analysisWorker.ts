@@ -18,10 +18,16 @@ import {
   RAW_EVIDENCE_VALUE_PREVIEW_MAX_CHARS,
   WORKER_RAW_DATA_MAX_ITEMS,
 } from '../constants/analysisThresholds';
-import type { WorkerRequest, WorkerResponse } from './protocols';
+import type { WorkerRequest, WorkerResponse, WorkerSuccessResponse, WorkerReplacementReceipt } from './protocols';
+import { RESOURCE_CONTRACT_VERSION, isWorkerTaskContext, sameWorkerTask } from './protocols';
+import type { WorkerResourceRef, WorkerTaskContext, WorkerReleaseAck } from './protocols';
+import type { WorkerResourceLease } from './protocols';
 import { createRawDataStore } from './rawDataStore';
+import { createNetworkResourceBudget, estimateNetworkGraph, networkTaskPeak, NETWORK_BUDGET_POLICY } from './networkResourceBudget';
 import { createNetlogDatasetStore } from './netlogDatasetStore';
 import { workerResultResources } from './workerResultResources';
+import { MAX_ANALYSIS_HEAVY_WAITING } from './analysisWorkerRegistry';
+import { isReplacementIntent, sameReplacementIntent } from './rawReplacementGuards';
 import { buildNetlogCompactEventIndex, readNetlogEventDetail } from './netlogDatasetIndexer';
 import { queryNetlogEvents, queryNetlogEventsWithRawSearch } from './netlogDatasetQuery';
 import { buildNetlogSourceChainDetailView, buildNetlogSourceChainView } from './netlogSourceChainView';
@@ -43,26 +49,312 @@ import {
 const ctx: Worker = self as any;
 
 // Worker 内缓存解析后的 rawData，避免 raw 搜索时反复 structured clone 大 JSON
-const rawDataStore = createRawDataStore({ maxItems: WORKER_RAW_DATA_MAX_ITEMS });
+const rawDataStore = createRawDataStore({ maxItems: NETWORK_BUDGET_POLICY.capacityBytes === null
+  ? WORKER_RAW_DATA_MAX_ITEMS : NETWORK_BUDGET_POLICY.maxRawItems });
 const netlogDatasetStore = createNetlogDatasetStore();
+const networkBudget = createNetworkResourceBudget(NETWORK_BUDGET_POLICY);
+const budgetCosts = new Map<string, { resources: Array<{ id: string; bytes: number }>; reportBytes: number }>();
+const budgetReleaseAcks = new Map<string, WorkerReleaseAck>();
+
+function isNetworkHeavy(msg: WorkerRequest): boolean {
+  return ['parse-har', 'parse-netlog', 'parse-large-netlog-file', 'import-netlog-dataset'].includes(msg.type);
+}
+
+function reserveNetworkTask(msg: WorkerRequest): void {
+  if (!isNetworkHeavy(msg) || !msg.context) return;
+  if (!msg.replacement && (msg.type === 'parse-har' || msg.type === 'parse-netlog')
+    && rawDataStore.size() >= (NETWORK_BUDGET_POLICY.capacityBytes === null
+      ? WORKER_RAW_DATA_MAX_ITEMS : NETWORK_BUDGET_POLICY.maxRawItems)) {
+    throw new Error('resource-stop：原始证据驻留上限已满，请先释放不再使用的文件；原证据已保留');
+  }
+  const payload = msg.payload;
+  if (NETWORK_BUDGET_POLICY.capacityBytes !== null && isFileStreamParseSession(payload)
+    && payload.container === 'gzip') throw new Error('resource-stop：解压峰值尚未标定，原证据已保留');
+  const file = payload instanceof File ? payload
+    : payload && typeof payload === 'object' && 'file' in payload && payload.file instanceof File ? payload.file : undefined;
+  const inputBytes = file?.size ?? (typeof payload === 'string' ? payload.length * 2 : estimateNetworkGraph(payload));
+  networkBudget.reserve(msg.context, networkTaskPeak(NETWORK_BUDGET_POLICY, inputBytes,
+    msg.type === 'import-netlog-dataset' || msg.type === 'parse-large-netlog-file'));
+}
+
+function priceNetworkResult(response: WorkerSuccessResponse, raw?: unknown): void {
+  if (!taskContexts.has(response.id)) return;
+  const refs = workerResultResources(response);
+  const resources: Array<{ id: string; bytes: number }> = [];
+  if (refs.rawDataId) resources.push({ id: refs.rawDataId,
+    bytes: estimateNetworkGraph(raw ?? rawDataStore.get(refs.rawDataId)) });
+  if (refs.analysisId) resources.push({ id: refs.analysisId,
+    bytes: estimateNetworkGraph(netlogDatasetStore.get(refs.analysisId)) });
+  const reportBytes = estimateNetworkGraph(response.payload, response.events, response.datasetMeta);
+  const cost = resources.reduce((n, item) => n + item.bytes, reportBytes);
+  // Worker output and its main-thread clone overlap until task-settled.
+  networkBudget.check(response.id, cost + reportBytes + NETWORK_BUDGET_POLICY.workspaceFloorBytes);
+  budgetCosts.set(response.id, { resources, reportBytes });
+}
 
 interface ActiveTask {
   controller: AbortController;
   done: Promise<void>;
   finish: () => void;
   cancellations: Promise<void>[];
+  readerState: 'closed' | 'not-applicable' | 'open' | 'unconfirmed';
 }
 const activeTasks = new Map<string, ActiveTask>();
+const terminalTasks = new Map<string, ActiveTask['readerState']>();
+const taskContexts = new Map<string, WorkerTaskContext>();
+const resourceOwners = new Map<string, WorkerResourceRef>();
+const rawResourceKinds = new Map<string, 'har' | 'netlog'>();
+const taskResources = new Map<string, WorkerResourceRef[]>();
+const releaseRequests = new Map<string, NonNullable<WorkerRequest['releaseRequest']>>();
+const activeLeases = new Map<string, WorkerResourceLease[]>();
+let workerIdentity: WorkerTaskContext['task'] | undefined;
+const fileGenerations = new Map<string, { revision: number; generation: number }>();
+let heavyRunning = false;
+const heavyQueue = new Map<string, { id: string; start: () => void }>();
+const parseReplacements = new Map<string, NonNullable<WorkerRequest['replacement']>>();
+let replacement: {
+  receipt: WorkerReplacementReceipt;
+  raw?: unknown;
+  rawDataId?: string;
+  finish: () => void;
+  accepted: boolean;
+} | undefined;
 
-function sendResponse(response: WorkerResponse) {
+function rawPresent(id: string): boolean {
+  try { rawDataStore.get(id); return true; } catch { return false; }
+}
+
+function parseResourceRefs(response: WorkerSuccessResponse, context: WorkerTaskContext): WorkerResourceRef[] {
+  const refs = workerResultResources(response);
+  const owner = { ...context.task, ownerKind: 'file-revision' as const };
+  return [
+    ...(refs.analysisId ? [{ kind: 'dataset' as const, resourceId: refs.analysisId, analysisId: refs.analysisId, owner }] : []),
+    ...(refs.rawDataId ? [{ kind: 'raw-store' as const, resourceId: refs.rawDataId, rawDataId: refs.rawDataId, owner }] : []),
+  ];
+}
+
+/** Hold one parser candidate outside the two resident raw slots until App acceptance.
+ * Awaiting this gate retains real heavy admission while light evidence RPCs remain free.
+ */
+async function publishParseResult(response: WorkerSuccessResponse, raw?: unknown): Promise<void> {
+  try { priceNetworkResult(response, raw); }
+  catch (error) {
+    const refs = workerResultResources(response);
+    if (refs.rawDataId && !parseReplacements.has(response.id)) rawDataStore.release(refs.rawDataId);
+    if (refs.analysisId) netlogDatasetStore.release(refs.analysisId);
+    throw error;
+  }
+  const intent = parseReplacements.get(response.id);
+  const context = taskContexts.get(response.id);
+  if (!intent || !context) { sendResponse(response); return; }
+  throwIfCancelled(response.id);
+  if (replacement && !replacement.accepted) throw new Error('resource-stop：上一替换事务尚未确认');
+  const resources = parseResourceRefs(response, context);
+  let finish: () => void = () => undefined;
+  const done = new Promise<void>(resolve => { finish = resolve; });
+  const candidate = {
+    receipt: { transaction: context, intent, candidateId: response.rawDataId ?? `candidate-${response.id}`,
+      state: 'prepared' as WorkerReplacementReceipt['state'], resources: [],
+      oldEntryPresent: rawPresent(intent.target.resourceId) },
+    raw, rawDataId: response.rawDataId, finish, accepted: false,
+  };
+  replacement = candidate;
+  const task = activeTasks.get(response.id);
+  const abort = () => {
+    if (candidate.receipt.state !== 'prepared') return;
+    for (const resource of resources) {
+      if (resource.kind === 'dataset') netlogDatasetStore.release(resource.resourceId);
+    }
+    // Private candidates were never resident owners. Stop ACKs must not advertise
+    // their reserved IDs as live resources or schedule a second, invalid release.
+    taskResources.delete(response.id);
+    candidate.raw = undefined;
+    candidate.receipt = { ...candidate.receipt, state: 'discarded',
+      oldEntryPresent: rawPresent(intent.target.resourceId) };
+    candidate.accepted = true;
+    finish();
+  };
+  task?.controller.signal.addEventListener('abort', abort, { once: true });
+  sendResponse({ ...response, replacement: candidate.receipt });
+  await done;
+  task?.controller.signal.removeEventListener('abort', abort);
+  if (candidate.receipt.state !== 'committed') return;
+  // The terminal receipt contains only resource identities; raw/results are not a history cache.
+}
+
+function handleReplacementControl(msg: Extract<WorkerRequest, { type: 'raw-replacement-control' }>): void {
+  const payload = msg.payload;
+  if (!payload || !isWorkerTaskContext(payload.transaction) || !isReplacementIntent(payload.intent)
+    || typeof payload.candidateId !== 'string'
+    || !contextEpochMatches(payload.intent.target, payload.transaction)
+    || !['commit', 'inspect', 'accept'].includes(payload.action)) return;
+  const candidate = replacement;
+  const matches = candidate && sameWorkerTask(candidate.receipt.transaction.task, payload.transaction.task)
+    && candidate.receipt.transaction.generation === payload.transaction.generation
+    && sameReplacementIntent(candidate.receipt.intent, payload.intent)
+    && candidate.receipt.candidateId === payload.candidateId;
+  if (!matches || !candidate) {
+    ctx.postMessage({ type: 'raw-replacement-receipt', id: msg.id, receipt: {
+      transaction: payload.transaction, intent: payload.intent, candidateId: payload.candidateId,
+      state: 'unknown', resources: [], oldEntryPresent: rawPresent(payload.intent.target.resourceId),
+    } } satisfies WorkerResponse);
+    return;
+  }
+  if (payload.action === 'commit' && candidate.receipt.state === 'prepared') {
+    const target = resourceOwners.get(payload.intent.target.resourceId);
+    const task = activeTasks.get(payload.transaction.task.taskId);
+    const current = fileGenerations.get(payload.transaction.task.fileId);
+    if (!target || !sameWorkerTask(target.owner, payload.intent.target.owner)
+      || !rawPresent(target.resourceId) || !task || task.controller.signal.aborted
+      || current?.revision !== payload.transaction.task.revision
+      || current.generation !== payload.transaction.generation) {
+      candidate.receipt = { ...candidate.receipt, state: 'rejected',
+        oldEntryPresent: rawPresent(payload.intent.target.resourceId) };
+      for (const resource of taskResources.get(payload.transaction.task.taskId) ?? []) {
+        if (resource.kind === 'dataset') netlogDatasetStore.release(resource.resourceId);
+      }
+      taskResources.delete(payload.transaction.task.taskId);
+    } else {
+      // No await between target validation, slot exchange and terminal recording.
+      if (candidate.rawDataId) rawDataStore.replace(target.resourceId, candidate.rawDataId, candidate.raw);
+      else rawDataStore.release(target.resourceId); // Large NetLog retains its existing Dataset path.
+      resourceOwners.delete(target.resourceId);
+      const resources = taskResources.get(payload.transaction.task.taskId) ?? [];
+      for (const resource of resources) resourceOwners.set(resource.resourceId, resource);
+      if (candidate.rawDataId) rawResourceKinds.set(candidate.rawDataId, payload.intent.kind);
+      candidate.receipt = { ...candidate.receipt, state: 'committed', resources, oldEntryPresent: false };
+      const cost = budgetCosts.get(payload.transaction.task.taskId);
+      if (cost) networkBudget.commit(payload.transaction.task.taskId, cost.resources, cost.reportBytes);
+      networkBudget.requestRelease(target.resourceId);
+    }
+    candidate.raw = undefined;
+    candidate.finish();
+  }
+  if (payload.action === 'accept' && candidate.receipt.state !== 'prepared') {
+    candidate.accepted = true;
+    if (candidate.receipt.state === 'committed') networkBudget.confirmRelease(payload.intent.target.resourceId);
+  }
+  ctx.postMessage({ type: 'raw-replacement-receipt', id: msg.id, receipt: candidate.receipt,
+    budget: networkBudget.snapshot() } satisfies WorkerResponse);
+}
+
+function isHeavyRequest(msg: WorkerRequest): boolean {
+  return msg.type.startsWith('parse-') || msg.type === 'import-netlog-dataset';
+}
+
+/** Mirror host admission defensively; light evidence queries do not join this queue. */
+async function acquireHeavySlot(msg: WorkerRequest, task: ActiveTask): Promise<void> {
+  if (!heavyRunning) {
+    heavyRunning = true;
+    return;
+  }
+  const key = msg.context?.task.fileId ?? msg.id;
+  if (!heavyQueue.has(key) && heavyQueue.size >= MAX_ANALYSIS_HEAVY_WAITING) {
+    throw new Error('resource-stop：重解析等候队列已满');
+  }
+  sendProgress(msg.id, '正在排队，等待当前重解析结束');
+  await new Promise<void>(resolve => {
+    const previous = heavyQueue.get(key);
+    if (previous) activeTasks.get(previous.id)?.controller.abort();
+    const abort = () => {
+      if (heavyQueue.get(key)?.id === msg.id) heavyQueue.delete(key);
+      resolve();
+    };
+    task.controller.signal.addEventListener('abort', abort, { once: true });
+    heavyQueue.set(key, { id: msg.id, start: () => {
+      task.controller.signal.removeEventListener('abort', abort);
+      resolve();
+    } });
+  });
+  throwIfCancelled(msg.id);
+}
+
+function returnHeavySlot(): void {
+  const next = heavyQueue.entries().next().value;
+  if (next) {
+    heavyQueue.delete(next[0]);
+    next[1].start();
+  } else heavyRunning = false;
+}
+
+function sendResponse(response: Exclude<WorkerResponse, { type: 'raw-replacement-receipt' }>) {
   if (activeTasks.get(response.id)?.controller.signal.aborted) {
     if (response.type === 'success') {
       const { analysisId, rawDataId } = workerResultResources(response);
       if (analysisId) netlogDatasetStore.release(analysisId);
       if (rawDataId) rawDataStore.release(rawDataId);
     }
+    // No clone was sent, so there is no main-thread report charge to settle.
     return;
   }
+  const context = taskContexts.get(response.id);
+  if (context) response.context = context;
+  if (response.type === 'error' && context) response.producedResources = {
+    contractVersion: RESOURCE_CONTRACT_VERSION, producer: context.task,
+    resources: taskResources.get(response.id) ?? [],
+  };
+  if (response.type === 'success' && context) {
+    if (['har', 'netlog', 'netlog-dataset'].includes(response.resultType)) {
+      try {
+        if (!budgetCosts.has(response.id)) priceNetworkResult(response);
+        const cost = budgetCosts.get(response.id);
+        if (cost) response.budgetReportBytes = cost.reportBytes;
+        if (cost && response.replacement?.state !== 'prepared') {
+          networkBudget.commit(response.id, cost.resources, cost.reportBytes);
+        } else if (cost) {
+          networkBudget.publishReport(response.id, cost.reportBytes);
+        }
+        response.budget = networkBudget.snapshot();
+      } catch (error) {
+        const refs = workerResultResources(response);
+        if (refs.rawDataId && !response.replacement) rawDataStore.release(refs.rawDataId);
+        if (refs.analysisId) netlogDatasetStore.release(refs.analysisId);
+        throw error;
+      }
+    }
+    response.borrowedInputs = activeLeases.get(response.id) ?? [];
+    const refs = workerResultResources(response);
+    const resources: WorkerResourceRef[] = [];
+    const owner = { ...context.task, ownerKind: 'file-revision' as const };
+    if (refs.analysisId) resources.push({
+      kind: 'dataset', resourceId: refs.analysisId, analysisId: refs.analysisId, owner,
+    });
+    if (refs.rawDataId) resources.push({
+      kind: 'raw-store', resourceId: refs.rawDataId, rawDataId: refs.rawDataId, owner,
+    });
+    if (response.replacement?.state !== 'prepared') {
+      for (const resource of resources) resourceOwners.set(resource.resourceId, resource);
+      if (refs.rawDataId && (response.resultType === 'har' || response.resultType === 'netlog')) {
+        rawResourceKinds.set(refs.rawDataId, response.resultType);
+      }
+    }
+    if (resources.length) taskResources.set(response.id, resources);
+    response.producedResources = { contractVersion: RESOURCE_CONTRACT_VERSION,
+      producer: context.task, resources: response.replacement?.state === 'prepared' ? [] : resources };
+    const release = releaseRequests.get(response.id);
+    if (release) {
+      const resource = release.resource;
+      const activeLeaseCount = resource.kind === 'dataset'
+        ? netlogDatasetStore.activeLeaseCount(resource.resourceId) : 0;
+      const storeEntryPresent = resource.kind === 'dataset'
+        ? Boolean(netlogDatasetStore.get(resource.resourceId)) || netlogDatasetStore.isReleaseRequested(resource.resourceId)
+        : (() => { try { rawDataStore.get(resource.resourceId); return true; } catch { return false; } })();
+      const observation = { contractVersion: RESOURCE_CONTRACT_VERSION, releaseId: release.releaseId,
+        resource, observedBy: { workerId: context.task.workerId, workerEpoch: context.task.workerEpoch } };
+      if (activeLeaseCount > 0 && storeEntryPresent) response.releaseAck = {
+        ...observation, status: 'deferred', activeLeaseCount, storeEntryPresent: true,
+      };
+      else if (!storeEntryPresent) response.releaseAck = {
+        ...observation,
+        status: response.payload && typeof response.payload === 'object' && 'released' in response.payload
+          && response.payload.released ? 'released' : 'already-released',
+        activeLeaseCount: 0, readerState: 'not-applicable', storeEntryPresent: false,
+      };
+      networkBudget.requestRelease(resource.resourceId);
+      if (response.releaseAck) budgetReleaseAcks.set(release.releaseId, response.releaseAck);
+    }
+  }
+  if (response.type === 'success' && context) response.budget = networkBudget.snapshot();
   ctx.postMessage(response);
 }
 
@@ -85,6 +377,7 @@ function taskStream(id: string, source: ReadableStream<Uint8Array>): ReadableStr
   const task = activeTasks.get(id);
   if (!task) return source;
   const reader = source.getReader();
+  task.readerState = 'open';
   let lastYield = performance.now();
   let cancellation: Promise<void> | undefined;
   const unlock = () => {
@@ -93,7 +386,12 @@ function taskStream(id: string, source: ReadableStream<Uint8Array>): ReadableStr
   };
   const cancel = (reason: unknown) => {
     if (!cancellation) {
-      cancellation = reader.cancel(reason).catch(() => undefined).finally(unlock);
+      cancellation = reader.cancel(reason).then(() => {
+        task.readerState = 'closed';
+      }, () => {
+        // A failed reader cancellation is not proof that reading has stopped.
+        task.readerState = 'unconfirmed';
+      }).finally(unlock);
       task.cancellations.push(cancellation);
     }
     return cancellation;
@@ -121,6 +419,7 @@ function taskStream(id: string, source: ReadableStream<Uint8Array>): ReadableStr
         const { done, value } = await reader.read();
         if (task.controller.signal.aborted) return;
         if (done) {
+          task.readerState = 'closed';
           unlock();
           controller.close();
         } else {
@@ -252,10 +551,13 @@ async function readWorkerFileText(payload: unknown, id: string): Promise<unknown
     const reader = taskStream(id, stream).getReader();
     const decoder = new TextDecoder();
     const chunks: string[] = [];
+    let bytesRead = 0;
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
+        bytesRead += value.byteLength;
+        networkBudget.check(id, networkTaskPeak(NETWORK_BUDGET_POLICY, bytesRead, false));
         chunks.push(decoder.decode(value, { stream: true }));
       }
       chunks.push(decoder.decode());
@@ -359,6 +661,7 @@ async function parseLargeNetlogFile(payload: File | {
     });
     const analyzer = createNetlogStreamingAnalyzer();
     const { index: eventIndex, parseSkipStats, endpointEvidence, dataLoaded, dnsState, proxyState, quicState, http2State, socketsState, cacheState, altSvcState, streamPoolState, reportingState, timelineState, modulesState, prerenderState } = await buildNetlogCompactEventIndex(file, {
+      beforeAllocate: bytes => networkBudget.allocate(id, bytes),
       stream: inputStream,
       onTopLevelField: (key, value) => analyzer.applyMetadata({ [key]: value }),
       onEvent: (event, trace) => analyzer.accept(event, trace.eventId, trace.eventRoot),
@@ -413,7 +716,7 @@ async function parseLargeNetlogFile(payload: File | {
       endpointEvidenceCount: endpointEvidence.failedOrSlowIps.length,
       ...parseSkipStats,
     });
-    sendResponse({
+    await publishParseResult({
       type: 'success',
       id,
       resultType: 'netlog',
@@ -511,7 +814,7 @@ async function parseLargeNetlogFile(payload: File | {
     phaseIndex: 3,
     phaseCount: 5,
   });
-  const { result, eventsPreview, meta } = analyzer.finish();
+  const { result, eventsPreview, meta } = analyzer.finish(scanMeta.reachedEventsEnd && scanMeta.skippedEvents === 0);
   logLargeNetlogDebug(id, 'worker:finish-scan', {
     bytesRead: scanMeta.bytesRead,
     fileSize: file.size,
@@ -574,7 +877,7 @@ async function parseLargeNetlogFile(payload: File | {
   };
   const duration = performance.now() - start;
   logLargeNetlogDebug(id, 'worker:success', { duration });
-  sendResponse({
+  await publishParseResult({
     type: 'success',
     id,
     resultType: 'netlog',
@@ -595,11 +898,86 @@ function compactSearchMatchValue(value: unknown): unknown {
 
 ctx.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
+  if (msg.type === 'network-budget-control') {
+    const context = msg.context;
+    if (!isWorkerTaskContext(context)) return;
+    if (msg.payload.action === 'report-released') {
+      const original = taskContexts.get(msg.payload.taskId);
+      if (original && sameWorkerTask(original.task, context.task)
+        && original.generation === context.generation) networkBudget.releaseReport(msg.payload.taskId);
+    } else {
+      const ack = budgetReleaseAcks.get(msg.payload.releaseId);
+      if (ack && ack.resource.resourceId === msg.payload.resourceId
+        && sameWorkerTask(ack.resource.owner, context.task)
+        && (ack.status === 'released' || ack.status === 'already-released')) {
+        networkBudget.confirmRelease(msg.payload.resourceId);
+        budgetReleaseAcks.delete(msg.payload.releaseId);
+      }
+    }
+    return;
+  }
+  if (msg.type === 'raw-replacement-control') { handleReplacementControl(msg); return; }
+  if (msg.context !== undefined) {
+    if (!isWorkerTaskContext(msg.context)) {
+      sendError(msg.id, new Error('Worker 身份包络无效'));
+      return;
+    }
+    if (workerIdentity && (workerIdentity.workerId !== msg.context.task.workerId
+      || workerIdentity.workerEpoch !== msg.context.task.workerEpoch)) {
+      sendError(msg.id, new Error('Worker epoch-mismatch'));
+      return;
+    }
+    workerIdentity = msg.context.task;
+    // A cancel control channel carries the target identity, not its own RPC id.
+    if (msg.type !== 'cancel-task' && msg.context.task.taskId !== msg.id) {
+      sendError(msg.id, new Error('Worker task identity mismatch'));
+      return;
+    }
+    taskContexts.set(msg.id, msg.context);
+    if (isHeavyRequest(msg)) {
+      const previous = fileGenerations.get(msg.context.task.fileId);
+      if (previous && (msg.context.task.revision < previous.revision
+        || (msg.context.task.revision === previous.revision && msg.context.generation < previous.generation))) {
+        sendError(msg.id, new Error('旧文件 revision/generation 请求已拒绝'));
+        return;
+      }
+      fileGenerations.set(msg.context.task.fileId, {
+        revision: msg.context.task.revision, generation: msg.context.generation,
+      });
+    }
+  }
   if (msg.type === 'cancel-task') {
     const task = activeTasks.get(msg.payload.taskId);
+    const terminal = terminalTasks.get(msg.payload.taskId);
+    const target = taskContexts.get(msg.payload.taskId);
+    if (msg.context && (!target || !sameWorkerTask(msg.context.task, target.task)
+      || msg.context.generation !== target.generation)) {
+      sendError(msg.id, new Error('取消未完成：owner/task/generation 不匹配'));
+      return;
+    }
+    if (!task && terminal === undefined) {
+      sendError(msg.id, new Error('取消未完成：目标任务不存在，无法确认停止'));
+      return;
+    }
+    const wasQueued = Array.from(heavyQueue.values()).some(item => item.id === msg.payload.taskId);
     task?.controller.abort();
     await task?.done;
-    sendResponse({ type: 'cancelled', id: msg.id, taskId: msg.payload.taskId });
+    const readerState = task?.readerState ?? terminal;
+    if (readerState !== 'closed' && readerState !== 'not-applicable') {
+      sendError(msg.id, new Error('取消未完成：读取器关闭尚未确认'));
+      return;
+    }
+    sendResponse({
+      type: 'cancelled', id: msg.id, taskId: msg.payload.taskId,
+      stopEvidence: { outcome: wasQueued ? 'not-started' : task ? 'stopped' : 'already-terminal', workStopped: true, readerState },
+      ...(target ? { ack: {
+        contractVersion: RESOURCE_CONTRACT_VERSION, cancelId: msg.id, target: target.task,
+        outcome: wasQueued ? 'not-started' : task ? 'stopped' : 'already-terminal',
+        workStopped: true, readerState,
+        producedResources: { contractVersion: RESOURCE_CONTRACT_VERSION, producer: target.task,
+          resources: taskResources.get(msg.payload.taskId) ?? [] },
+      } } : {}),
+    });
     return;
   }
   let finish: () => void = () => undefined;
@@ -608,11 +986,85 @@ ctx.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
     done: new Promise<void>(resolve => { finish = resolve; }),
     finish: () => finish(),
     cancellations: [],
+    readerState: 'not-applicable',
   };
   activeTasks.set(msg.id, task);
   const start = performance.now();
+  let returnDatasetLease: (() => void) | undefined;
+  let ownsHeavySlot = false;
 
   try {
+    if (msg.networkBudget?.version === 'har-netlog-budget-v1') {
+      networkBudget.setExternalReportBytes(msg.networkBudget.externalReportBytes);
+    }
+    if (msg.replacement) {
+      const intent = msg.replacement;
+      if (!isReplacementIntent(intent)) throw new Error('替换意图无效');
+      const target = resourceOwners.get(intent.target.resourceId);
+      const formatMatches = intent.kind === 'har' ? msg.type === 'parse-har'
+        : msg.type === 'parse-netlog' || msg.type === 'parse-large-netlog-file';
+      if (!target || !formatMatches || rawResourceKinds.get(target.resourceId) !== intent.kind
+        || !sameWorkerTask(target.owner, intent.target.owner)
+        || !contextEpochMatches(target, msg.context) || !rawPresent(target.resourceId)
+        || msg.context?.task.fileId === target.owner.fileId
+        || (replacement && !replacement.accepted)) {
+        throw new Error('resource-stop：替换目标不匹配或上一事务尚未确认');
+      }
+      parseReplacements.set(msg.id, intent);
+    }
+    if (isHeavyRequest(msg)) {
+      await acquireHeavySlot(msg, task);
+      ownsHeavySlot = true;
+      throwIfCancelled(msg.id);
+      reserveNetworkTask(msg);
+    }
+    if (msg.releaseRequest) {
+      const release = msg.releaseRequest;
+      const stored = resourceOwners.get(release.resource.resourceId);
+      const epochMatches = contextEpochMatches(release.resource, msg.context);
+      if (release.contractVersion !== RESOURCE_CONTRACT_VERSION || release.releaseId !== msg.id
+        || !stored || !sameWorkerTask(stored.owner, release.resource.owner)
+        || !sameWorkerTask(stored.owner, release.requestedBy) || !epochMatches
+        || !resourcePayloadMatches(msg, release.resource)) {
+        const ack: WorkerReleaseAck = {
+          contractVersion: RESOURCE_CONTRACT_VERSION, releaseId: release.releaseId,
+          resource: release.resource,
+          observedBy: { workerId: workerIdentity?.workerId ?? '', workerEpoch: workerIdentity?.workerEpoch ?? 1 },
+          status: 'rejected', reason: epochMatches ? 'owner-mismatch' : 'epoch-mismatch',
+        };
+        sendResponse({ type: 'error', id: msg.id, error: `释放未完成：${ack.reason}`, releaseAck: ack });
+        return;
+      }
+      releaseRequests.set(msg.id, release);
+    }
+    if (msg.resource) {
+      const stored = resourceOwners.get(msg.resource.resourceId);
+      const current = msg.context && fileGenerations.get(msg.context.task.fileId);
+      const releasing = msg.type === 'release-netlog-dataset' || msg.type === 'release-raw-data';
+      if (!stored || !sameWorkerTask(stored.owner, msg.resource.owner)
+        || stored.kind !== msg.resource.kind
+        || !resourcePayloadMatches(msg, msg.resource)
+        || (msg.context && (msg.context.task.fileId !== stored.owner.fileId
+          || msg.context.task.revision !== stored.owner.revision))) {
+        throw new Error('资源 owner-mismatch；旧引用不能用于当前文件');
+      }
+      if (!releasing && msg.context && current && (current.revision !== msg.context.task.revision
+        || current.generation !== msg.context.generation)) throw new Error('旧文件 revision/generation 已失效');
+    }
+    if ((msg.type.startsWith('get-netlog-') || msg.type.startsWith('query-netlog-'))
+      && msg.payload && typeof msg.payload === 'object'
+      && 'analysisId' in msg.payload && typeof msg.payload.analysisId === 'string') {
+      returnDatasetLease = netlogDatasetStore.borrow(msg.payload.analysisId, msg.id);
+      if (!returnDatasetLease) throw new Error('NetLog Dataset 已释放、正在释放或不可用');
+      if (msg.context && msg.resource) {
+        const lease = msg.borrowedInputs?.[0];
+        if (!lease || msg.borrowedInputs?.length !== 1 || lease.contractVersion !== RESOURCE_CONTRACT_VERSION
+          || lease.state !== 'active' || !sameWorkerTask(lease.borrower, msg.context.task)
+          || lease.resource.resourceId !== msg.resource.resourceId
+          || !sameWorkerTask(lease.resource.owner, msg.resource.owner)) throw new Error('Dataset lease identity mismatch');
+        activeLeases.set(msg.id, [lease]);
+      }
+    }
     switch (msg.type) {
       case 'parse-netlog': {
         sendStructuredProgress(msg.id, start, {
@@ -647,9 +1099,10 @@ ctx.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
           phaseIndex: 4,
           phaseCount: 5,
         });
-        const rawDataId = rawDataStore.keep('netlog', rawData);
+        const rawDataId = msg.replacement ? rawDataStore.reserveId('netlog')
+          : rawDataStore.keep('netlog', rawData, Boolean(msg.context));
         const duration = performance.now() - start;
-        sendResponse({
+        await publishParseResult({
           type: 'success',
           id: msg.id,
           resultType: 'netlog',
@@ -657,7 +1110,7 @@ ctx.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
           events,
           rawDataId,
           duration,
-        });
+        }, rawData);
         break;
       }
 
@@ -696,16 +1149,17 @@ ctx.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
           phaseIndex: 4,
           phaseCount: 5,
         });
-        const rawDataId = rawDataStore.keep('har', rawData);
+        const rawDataId = msg.replacement ? rawDataStore.reserveId('har')
+          : rawDataStore.keep('har', rawData, Boolean(msg.context));
         const duration = performance.now() - start;
-        sendResponse({
+        await publishParseResult({
           type: 'success',
           id: msg.id,
           resultType: 'har',
           payload: harResult,
           rawDataId,
           duration,
-        });
+        }, rawData);
         break;
       }
 
@@ -910,9 +1364,10 @@ ctx.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
       }
 
       case 'release-raw-data': {
+        if (!msg.payload?.rawDataId && !msg.payload?.all) throw new Error('释放目标 rawDataId 缺失');
         let released = false;
         if (msg.payload?.all) {
-          released = rawDataStore.releaseAll();
+          throw new Error('共享 Worker 不支持全局释放；请指定目标 rawDataId');
         } else if (msg.payload?.rawDataId) {
           released = rawDataStore.release(msg.payload.rawDataId);
         }
@@ -940,6 +1395,7 @@ ctx.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
         });
         try {
           const { index: eventIndex, parseSkipStats, endpointEvidence, dataLoaded, dnsState, proxyState, quicState, http2State, socketsState, cacheState, altSvcState, streamPoolState, reportingState, timelineState, modulesState, prerenderState } = await buildNetlogCompactEventIndex(msg.payload.file, {
+            beforeAllocate: bytes => networkBudget.allocate(msg.id, bytes),
             stream: taskStream(msg.id, msg.payload.file.stream()),
           });
           throwIfCancelled(msg.id);
@@ -1169,7 +1625,7 @@ ctx.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
         const dataset = netlogDatasetStore.get(msg.payload.analysisId);
         if (!dataset?.eventIndex) throw new Error(`NetLog Dataset 不存在或未完成索引：${msg.payload.analysisId}`);
         const payload = msg.payload.searchText?.trim()
-          ? await queryNetlogEventsWithRawSearch(dataset.file, dataset.eventIndex, msg.payload)
+          ? await queryNetlogEventsWithRawSearch(dataset.file, dataset.eventIndex, msg.payload, task.controller.signal)
           : queryNetlogEvents(dataset.eventIndex, msg.payload);
         const duration = performance.now() - start;
         sendResponse({
@@ -1212,15 +1668,16 @@ ctx.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
       }
 
       case 'release-netlog-dataset': {
-        let releasedCount = 0;
+        if (!msg.payload?.analysisId && !msg.payload?.all) throw new Error('释放目标 analysisId 缺失');
         let released = false;
         if (msg.payload?.all) {
-          releasedCount = netlogDatasetStore.releaseAll();
-          released = releasedCount > 0;
+          throw new Error('共享 Worker 不支持全局释放；请指定目标 analysisId');
         } else if (msg.payload?.analysisId) {
           released = netlogDatasetStore.release(msg.payload.analysisId);
         }
         const duration = performance.now() - start;
+        const analysisId = msg.payload?.analysisId;
+        const activeLeaseCount = analysisId ? netlogDatasetStore.activeLeaseCount(analysisId) : 0;
         sendResponse({
           type: 'success',
           id: msg.id,
@@ -1230,6 +1687,11 @@ ctx.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
             analysisId: msg.payload?.analysisId,
             all: Boolean(msg.payload?.all),
             remaining: netlogDatasetStore.size(),
+            status: activeLeaseCount > 0 ? 'deferred' : released ? 'released' : 'already-released',
+            activeLeaseCount,
+            storeEntryPresent: analysisId
+              ? Boolean(netlogDatasetStore.get(analysisId)) || netlogDatasetStore.isReleaseRequested(analysisId)
+              : false,
           },
           duration,
         });
@@ -1242,8 +1704,41 @@ ctx.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
   } catch (err) {
     sendError(msg.id, err);
   } finally {
+    parseReplacements.delete(msg.id);
     await Promise.all(task.cancellations);
+    returnDatasetLease?.();
+    for (const lease of activeLeases.get(msg.id) ?? []) {
+      lease.state = 'returned';
+      if (msg.context) ctx.postMessage({ type: 'lease-returned', id: msg.id, context: msg.context, lease } satisfies WorkerResponse);
+    }
+    activeLeases.delete(msg.id);
+    networkBudget.settled(msg.id, task.readerState);
+    budgetCosts.delete(msg.id);
     activeTasks.delete(msg.id);
+    terminalTasks.set(msg.id, task.readerState);
     task.finish();
+    if (isHeavyRequest(msg) && msg.context) ctx.postMessage({
+      type: 'task-settled', id: msg.id, context: msg.context,
+      readerState: task.readerState === 'open' ? 'unconfirmed' : task.readerState,
+      budget: networkBudget.snapshot(),
+    } satisfies WorkerResponse);
+    if (ownsHeavySlot) returnHeavySlot();
+    if (!isHeavyRequest(msg)) {
+      terminalTasks.delete(msg.id);
+      taskContexts.delete(msg.id);
+      releaseRequests.delete(msg.id);
+    }
   }
 });
+
+function contextEpochMatches(resource: WorkerResourceRef, context: WorkerTaskContext | undefined): boolean {
+  return Boolean(context && context.task.workerId === resource.owner.workerId
+    && context.task.workerEpoch === resource.owner.workerEpoch);
+}
+
+function resourcePayloadMatches(msg: WorkerRequest, resource: WorkerResourceRef): boolean {
+  if (!msg.payload || typeof msg.payload !== 'object') return false;
+  return resource.kind === 'dataset'
+    ? 'analysisId' in msg.payload && msg.payload.analysisId === resource.analysisId
+    : 'rawDataId' in msg.payload && msg.payload.rawDataId === resource.rawDataId;
+}

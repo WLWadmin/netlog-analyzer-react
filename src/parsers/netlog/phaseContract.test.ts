@@ -73,9 +73,11 @@ describe('Chromium phase contract', () => {
   it.each([-1, 3, 1.5, '1', null, false])(
     'all three intake paths reject illegal phase %j as file quality damage', async phase => {
       expect(() => parseLog({ events: [rawEvent(phase)] })).toThrow(FileQualityError);
-      expect(() => createNetlogStreamingAnalyzer().accept(rawEvent(phase))).toThrow(FileQualityError);
-      // Match analysisWorker's Dataset intake: the analyzer owns field quality
-      // checks; the standalone byte indexer does not validate event semantics.
+      const stream = createNetlogStreamingAnalyzer();
+      stream.accept(rawEvent(phase));
+      expect(() => stream.finish()).toThrow(FileQualityError);
+      // All-invalid captures are unavailable; mixed captures quarantine only
+      // the damaged rows while retaining their original byte directory.
       const analyzer = createNetlogStreamingAnalyzer();
       await expect(buildNetlogCompactEventIndex(fileFor([rawEvent(phase)]), {
         onEvent: (event, trace) => analyzer.accept(event, trace.eventId, trace.eventRoot),
@@ -209,11 +211,12 @@ it('regenerates a synthetic capture with official lifecycle pairs and instant ob
     expect(full.events[14].phaseName).toBe('NONE');
     expect(full.events[95]).toMatchObject({ typeName: 'REQUEST_ALIVE', phase: 2, phaseName: 'END' });
     expect(full.events[107]).toMatchObject({ typeName: 'HTTP2_SESSION_INITIALIZED', phase: 0, phaseName: 'NONE' });
-    expect(full.result.urlRequests.map(request => request.duration)).toEqual([23.5, 23.5]);
+    // REQUEST_ALIVE begins at step 0, before START_JOB at step 1 (0.25ms).
+    expect(full.result.urlRequests.map(request => request.duration)).toEqual([23.75, 23.75]);
     expect(full.result.urlRequests.map(request => request.outcome?.state)).toEqual(['failed', 'unknown']);
     const analyzer = createNetlogStreamingAnalyzer({ constants: raw.constants });
     raw.events.forEach((event: unknown) => analyzer.accept(event));
-    expect(analyzer.finish().result.urlRequests.map(request => request.duration)).toEqual([23.5, 23.5]);
+    expect(analyzer.finish().result.urlRequests.map(request => request.duration)).toEqual([23.75, 23.75]);
     const file = fileFor(raw.events, raw.constants);
     const { index } = await buildNetlogCompactEventIndex(file);
     for (const eventId of [0, 14, 95, 107, 191]) {

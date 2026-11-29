@@ -32,6 +32,7 @@ import { getHarRequestIssue, type HarRequestIssue } from '../../diagnosis/shared
 
 interface HarSummaryDiagnosisProps {
   result: HarAnalysisResult;
+  showInteractiveGuide?: boolean;
 }
 
 // ========== 工具函数 ==========
@@ -358,7 +359,7 @@ function useTopRequestColumns(): ColumnsType<TopRequest> {
 
 // ========== 主组件 ==========
 
-const HarSummaryDiagnosis: React.FC<HarSummaryDiagnosisProps> = ({ result }) => {
+const HarSummaryDiagnosis: React.FC<HarSummaryDiagnosisProps> = ({ result, showInteractiveGuide = true }) => {
   const diag = useMemo(() => diagnoseHar(result), [result]);
   const topColumns = useTopRequestColumns();
   const mustSeeInsights = useMemo(() => buildMustSeeInsights(result.entries, diag), [result.entries, diag]);
@@ -436,14 +437,14 @@ const HarSummaryDiagnosis: React.FC<HarSummaryDiagnosisProps> = ({ result }) => 
       </Card>
 
       {/* 最终诊断收敛层 */}
-      <FinalDiagnosisPanel
+      {showInteractiveGuide && <FinalDiagnosisPanel
         finalSummary={finalSummary}
         onShowExpertDetails={showAndScrollExpertDiagnosis}
         hideReferenceConclusions
         title="网络问题处理"
         modeLabelOverride="已完成请求检查"
         expertButtonText="查看现象明细"
-      />
+      />}
 
       <DnsAndIpEvidencePanel summary={dnsIpEvidence} />
 

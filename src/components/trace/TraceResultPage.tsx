@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ApartmentOutlined,
   DashboardOutlined,
@@ -11,6 +11,8 @@ import {
 import type { TraceAnalysisResult } from '../../diagnosis/trace';
 import { buildTraceJsonExport, buildTraceMarkdownReport, serializeTraceJsonExport } from '../../parsers/trace/exportTraceReport';
 import { useNavigation } from '../../contexts/NavigationContext';
+import { useFileViewPosition } from '../../contexts/useFileViewState';
+import { bindFileIdentity, getFileIdentity } from '../../contexts/fileIdentity';
 import type { TraceTab } from '../../utils/hashRouting';
 import { useExportPreview } from '../shared/useExportPreview';
 import type { TraceWorkbenchClient } from '../../workbench/client';
@@ -26,6 +28,7 @@ import TraceOverviewTab from './tabs/TraceOverviewTab';
 import TraceRenderingTab from './tabs/TraceRenderingTab';
 import TraceWorkbenchInternalPanel from './TraceWorkbenchInternalPanel';
 import ResultWorkbenchShell, { type ResultWorkbenchNavItem } from '../shared/ResultWorkbenchShell';
+import FileReliabilitySummary from '../shared/FileReliabilitySummary';
 import './traceResultPage.css';
 
 interface TraceResultPageProps {
@@ -51,10 +54,18 @@ const TraceResultPage: React.FC<TraceResultPageProps> = ({
   onTabChange,
   workbenchClient,
 }) => {
-  const { navigateTo } = useNavigation();
+  const { navigateTo, navigateBack, historyDepth } = useNavigation();
+  const [visitedTabs, setVisitedTabs] = useState<TraceTab[]>([activeTab]);
+  const activePageRef = useRef<HTMLDivElement>(null);
+  useFileViewPosition(result, `trace-${activeTab}`, activePageRef);
+  useEffect(() => {
+    setVisitedTabs(previous => previous.includes(activeTab) ? previous : [...previous, activeTab]);
+  }, [activeTab]);
   const [exportError, setExportError] = useState('');
   const { openExportPreview, exportPreview } = useExportPreview(result);
   const diagnosisViewModel = useMemo(() => buildTraceDiagnosisViewModel(result), [result]);
+  // Public evidence controls share the report revision used by WP03 navigation.
+  bindFileIdentity(result.context, getFileIdentity(result));
 
   const exportMarkdown = () => {
     setExportError('');
@@ -64,6 +75,8 @@ const TraceResultPage: React.FC<TraceResultPageProps> = ({
         filename: `chromium-trace-analysis-${Date.now()}.md`,
         mime: 'text/markdown;charset=utf-8',
         text: report,
+        formatLabel: 'Markdown',
+        scopeLabel: '当前 Trace 分析结果：诊断与性能报告',
       });
     } catch {
       setExportError('Markdown 导出失败，请重试。');
@@ -78,6 +91,8 @@ const TraceResultPage: React.FC<TraceResultPageProps> = ({
         filename: `chromium-trace-analysis-${Date.now()}.json`,
         mime: 'application/json;charset=utf-8',
         text: serializeTraceJsonExport(payload),
+        formatLabel: 'JSON',
+        scopeLabel: '当前 Trace 分析结果：结构化诊断数据',
       });
     } catch {
       setExportError('JSON 导出失败，请重试。');
@@ -108,6 +123,12 @@ const TraceResultPage: React.FC<TraceResultPageProps> = ({
       activeKey={activeTab}
       items={TABS}
       onChange={key => onTabChange?.(key as TraceTab)}
+      reliabilitySummary={<FileReliabilitySummary facts={{
+        originalRecords: { state: 'exact', value: result.intake.eventCount + result.context.quality.skippedEventCount },
+        reliableRecords: result.intake.eventCount, quarantinedRecords: 0,
+        excludedRecords: { state: 'exact', value: result.context.quality.skippedEventCount },
+        scanComplete: true, diagnosticFieldsInvalid: false,
+      }} />}
     >
       <section className="trace-result" aria-labelledby="trace-result-title">
         <header className="trace-result-heading">
@@ -135,6 +156,16 @@ const TraceResultPage: React.FC<TraceResultPageProps> = ({
         {exportError && <div className="trace-export-error" role="alert">{exportError}</div>}
 
         {activeTab === 'conclusion' && (
+          <AnalysisDisclaimer
+            title="Trace 分析边界"
+            description="当前结论只基于本次录制窗口内的有限事实。缺失采集上下文、未校准时间域或弱关联线索不会被写成确定根因。"
+          />
+        )}
+
+        {/* Keep visited public views mounted so expert disclosures and pagination
+            survive evidence visits. This does not create another Worker session. */}
+        <div ref={activeTab === 'conclusion' ? activePageRef : undefined} hidden={activeTab !== 'conclusion'}>
+        {(activeTab === 'conclusion' || visitedTabs.includes('conclusion')) && (
           <TraceConclusionTab
             observationOnlyMessage={diagnosisViewModel.observationOnlyMessage}
             primary={diagnosisViewModel.primary}
@@ -143,22 +174,30 @@ const TraceResultPage: React.FC<TraceResultPageProps> = ({
             onNavigateFact={navigateFact}
           />
         )}
-        {activeTab === 'overview' && <TraceOverviewTab result={result} />}
-        {activeTab === 'network' && <TraceNetworkTab context={result.context} />}
-        {activeTab === 'main-thread' && <TraceMainThreadTab context={result.context} />}
-        {activeTab === 'rendering' && <TraceRenderingTab context={result.context} />}
-        {activeTab === 'interactions' && <TraceInteractionsTab context={result.context} />}
-        {activeTab === 'evidence' && (
+        </div>
+        <div ref={activeTab === 'overview' ? activePageRef : undefined} hidden={activeTab !== 'overview'}>
+          {(activeTab === 'overview' || visitedTabs.includes('overview')) && <TraceOverviewTab result={result} />}
+        </div>
+        <div ref={activeTab === 'network' ? activePageRef : undefined} hidden={activeTab !== 'network'}>
+          {(activeTab === 'network' || visitedTabs.includes('network')) && <TraceNetworkTab context={result.context} />}
+        </div>
+        <div ref={activeTab === 'main-thread' ? activePageRef : undefined} hidden={activeTab !== 'main-thread'}>
+          {(activeTab === 'main-thread' || visitedTabs.includes('main-thread')) && <TraceMainThreadTab context={result.context} />}
+        </div>
+        <div ref={activeTab === 'rendering' ? activePageRef : undefined} hidden={activeTab !== 'rendering'}>
+          {(activeTab === 'rendering' || visitedTabs.includes('rendering')) && <TraceRenderingTab context={result.context} />}
+        </div>
+        <div ref={activeTab === 'interactions' ? activePageRef : undefined} hidden={activeTab !== 'interactions'}>
+          {(activeTab === 'interactions' || visitedTabs.includes('interactions')) && <TraceInteractionsTab context={result.context} />}
+        </div>
+        <div ref={activeTab === 'evidence' ? activePageRef : undefined} hidden={activeTab !== 'evidence'}>
+        {(activeTab === 'evidence' || visitedTabs.includes('evidence')) && (
           <TraceEvidenceTab
             context={result.context}
-            onReturnToConclusion={() => onTabChange?.('conclusion')}
+            onReturnToConclusion={() => historyDepth ? navigateBack() : onTabChange?.('conclusion')}
           />
         )}
-
-        <AnalysisDisclaimer
-          title="Trace 分析边界"
-          description="当前结论只基于本次录制窗口内的有限事实。缺失采集上下文、未校准时间域或弱关联线索不会被写成确定根因。"
-        />
+        </div>
 
         {isTraceWorkbenchEnabled() && (
           <TraceWorkbenchInternalPanel

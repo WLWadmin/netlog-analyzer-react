@@ -8,6 +8,7 @@
  */
 
 import type { HarAnalysisResult, HarRequestEntry } from '../../harParser';
+import { getFileIdentity } from '../../contexts/fileIdentity';
 import { buildHarRequestTimeRange } from './harWaterfall';
 import { HAR_RECOVERY_LIMITATION } from '../../utils/harRepair';
 import type { AnalysisResult, URLRequest, FailedDomain, SslIssue } from '../../parsers/netlog/parser';
@@ -570,13 +571,25 @@ export function combinedDiagnosisToCards(
     };
   });
   const fused = applyCombinedEvidenceFusion(withTimeRanges, harObservations, netlogObservations, correlations);
-  return harResult.repairInfo?.repaired ? fused.map(card => ({
-    ...card, confidence: 'low',
-    limitations: [...(card.limitations || []), HAR_RECOVERY_LIMITATION],
+  const harIncomplete = harResult.qualityReport?.assessment
+    ? ['partial', 'unavailable'].includes(harResult.qualityReport.assessment.availability)
+    : Boolean(harResult.repairInfo?.repaired);
+  const netlogIncomplete = netlogResult.qualityReport?.assessment
+    && ['partial', 'unavailable'].includes(netlogResult.qualityReport.assessment.availability);
+  const limitation = [
+    ...(harIncomplete ? [HAR_RECOVERY_LIMITATION] : []),
+    ...(netlogIncomplete ? ['NetLog 含隔离或缺失事件；未命中、终态与恢复不能作为完整采集结论。'] : []),
+  ].join(' ');
+  const completeCards = harIncomplete || netlogIncomplete ? fused.map(card => ({
+    ...card, confidence: 'low' as const,
+    limitations: [...(card.limitations || []), limitation],
     confidenceFactors: [...(card.confidenceFactors || []), {
-      label: 'HAR 局部恢复', impact: 'negative' as const, detail: HAR_RECOVERY_LIMITATION,
+      label: '采集完整性受限', impact: 'negative' as const, detail: limitation,
     }],
   })) : fused;
+  return completeCards.map(card => ({ ...card, evidenceFiles: {
+    har: getFileIdentity(harResult), netlog: getFileIdentity(netlogResult),
+  } }));
 }
 
 // ========== 联合采集质量 ==========
@@ -587,10 +600,21 @@ export function checkCombinedQuality(
 ): CollectionQuality {
   const issues: CollectionQuality['issues'] = [];
   const recommendations: string[] = [];
-  if (harResult.repairInfo?.repaired) {
+  const harIncomplete = harResult.qualityReport?.assessment
+    ? ['partial', 'unavailable'].includes(harResult.qualityReport.assessment.availability)
+    : Boolean(harResult.repairInfo?.repaired);
+  const netlogIncomplete = netlogResult.qualityReport?.assessment
+    && ['partial', 'unavailable'].includes(netlogResult.qualityReport.assessment.availability);
+  if (harIncomplete) {
     issues.push({
       type: 'incomplete_capture', severity: 'warning',
       message: 'HAR 记录不完整，关联率仅代表保留请求', detail: HAR_RECOVERY_LIMITATION,
+    });
+  }
+  if (netlogIncomplete) {
+    issues.push({
+      type: 'incomplete_capture', severity: 'warning', message: 'NetLog 含隔离或缺失事件',
+      detail: '联合诊断仅覆盖可靠事件；零命中不能证明正常或恢复，不能提高为确定根因。',
     });
   }
 
@@ -632,7 +656,8 @@ export function checkCombinedQuality(
 
   return {
     source: 'combined',
-    ...(harResult.repairInfo?.repaired ? { dataIncomplete: true } : {}),
+    sourceCoverage: { har: harResult.qualityReport?.assessment?.facts, netlog: netlogResult.qualityReport?.assessment?.facts },
+    ...(harIncomplete || netlogIncomplete ? { dataIncomplete: true } : {}),
     isDiagnosable: alignRate >= 0.2 && harResult.totalRequests >= 3 && netlogResult.totalEvents >= 20,
     issues,
     recommendations: recommendations.length > 0 ? recommendations : undefined,

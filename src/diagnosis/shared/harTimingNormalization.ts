@@ -28,6 +28,7 @@ export interface HarNormalizedTimingPhase {
     | 'derived-from-connect'
     | 'derived-from-worker-offsets';
   overlapsStandardTotal?: boolean;
+  attributionAvailable?: boolean;
 }
 
 export interface HarNormalizedTiming {
@@ -38,6 +39,7 @@ export interface HarNormalizedTiming {
   responseStartOffsetMs?: number;
   hasChromeDetail: boolean;
   contradictory: boolean;
+  positionsComplete: boolean;
 }
 
 const EPSILON_MS = 0.5;
@@ -50,6 +52,11 @@ function addPhase(phases: HarNormalizedTimingPhase[], phase: HarNormalizedTiming
   phases.push(phase);
 }
 
+function isUnknownPositionField(entry: HarRequestEntry, key: 'blocked' | 'dns' | 'connect' | 'ssl'): boolean {
+  const state = entry.standard.timings[key].state;
+  return state === 'missing' || state === 'invalid';
+}
+
 export function normalizeHarTiming(entry: HarRequestEntry): HarNormalizedTiming {
   const phases: HarNormalizedTimingPhase[] = [];
   const t = entry.timings;
@@ -57,6 +64,7 @@ export function normalizeHarTiming(entry: HarRequestEntry): HarNormalizedTiming 
   const chrome = entry.chromeTiming;
   let offset = 0;
   let accountedMs = 0;
+  let positionKnown = true;
 
   const blockedTotal = a.blocked === false ? undefined : t.blocked;
   const queueing = chrome?.blockedQueueingMs;
@@ -69,44 +77,56 @@ export function normalizeHarTiming(entry: HarRequestEntry): HarNormalizedTiming 
     if (hasChromeBlockedDetail) {
       const stalled = Math.max(0, blockedTotal - safeQueueing - safeProxy);
       if (isAvailable(queueing)) {
-        addPhase(phases, { key: 'queueing', available: true, durationMs: queueing, startOffsetMs: offset, source: 'chrome-custom' });
+        addPhase(phases, { key: 'queueing', available: true, positionAvailable: positionKnown, durationMs: queueing, startOffsetMs: offset, source: 'chrome-custom' });
         offset += queueing;
       }
       if (isAvailable(proxy)) {
-        addPhase(phases, { key: 'proxy', available: true, durationMs: proxy, startOffsetMs: offset, source: 'chrome-custom' });
+        addPhase(phases, { key: 'proxy', available: true, positionAvailable: positionKnown, durationMs: proxy, startOffsetMs: offset, source: 'chrome-custom' });
         offset += proxy;
       }
-      addPhase(phases, { key: 'stalled', available: true, durationMs: stalled, startOffsetMs: offset, source: 'derived-from-blocked' });
+      addPhase(phases, { key: 'stalled', available: true, positionAvailable: positionKnown, durationMs: stalled, startOffsetMs: offset, source: 'derived-from-blocked' });
       offset += stalled;
     } else {
-      addPhase(phases, { key: 'stalled', available: true, durationMs: blockedTotal, startOffsetMs: offset, source: 'derived-from-blocked' });
+      addPhase(phases, { key: 'stalled', available: true, positionAvailable: positionKnown, durationMs: blockedTotal, startOffsetMs: offset, source: 'derived-from-blocked' });
       offset += blockedTotal;
     }
     accountedMs += blockedTotal;
   }
+  if (isUnknownPositionField(entry, 'blocked')) positionKnown = false;
 
   if (a.dns !== false) {
-    addPhase(phases, { key: 'dns', available: true, durationMs: t.dns, startOffsetMs: offset, source: 'har-standard' });
+    addPhase(phases, { key: 'dns', available: true, positionAvailable: positionKnown, durationMs: t.dns, startOffsetMs: offset, source: 'har-standard' });
     offset += t.dns;
     accountedMs += t.dns;
   }
+  if (isUnknownPositionField(entry, 'dns')) positionKnown = false;
 
   const connectAvailable = a.connect !== false;
   const sslAvailable = a.ssl !== false;
   if (connectAvailable && sslAvailable) {
     const tcp = Math.max(0, t.connect - t.ssl);
-    addPhase(phases, { key: 'tcp', available: true, durationMs: tcp, startOffsetMs: offset, source: 'derived-from-connect' });
+    addPhase(phases, { key: 'tcp', available: true, positionAvailable: positionKnown, durationMs: tcp, startOffsetMs: offset, source: 'derived-from-connect' });
     offset += tcp;
-    addPhase(phases, { key: 'ssl', available: true, durationMs: t.ssl, startOffsetMs: offset, source: 'har-standard' });
+    addPhase(phases, { key: 'ssl', available: true, positionAvailable: positionKnown, durationMs: t.ssl, startOffsetMs: offset, source: 'har-standard' });
     offset += t.ssl;
     accountedMs += t.connect;
   } else if (connectAvailable) {
-    addPhase(phases, { key: 'tcp', available: true, durationMs: t.connect, startOffsetMs: offset, source: 'har-standard' });
+    addPhase(phases, {
+      key: 'tcp',
+      available: true,
+      positionAvailable: positionKnown,
+      durationMs: t.connect,
+      startOffsetMs: offset,
+      source: 'har-standard',
+      attributionAvailable: !isUnknownPositionField(entry, 'ssl'),
+    });
     offset += t.connect;
     accountedMs += t.connect;
   } else if (sslAvailable) {
-    addPhase(phases, { key: 'ssl', available: true, durationMs: t.ssl, startOffsetMs: offset, source: 'har-standard' });
+    addPhase(phases, { key: 'ssl', available: true, positionAvailable: false, durationMs: t.ssl, startOffsetMs: offset, source: 'har-standard' });
+    positionKnown = false;
   }
+  if (isUnknownPositionField(entry, 'connect')) positionKnown = false;
 
   const workerStart = chrome?.workerStartMs;
   const workerReady = chrome?.workerReadyMs;
@@ -135,24 +155,27 @@ export function normalizeHarTiming(entry: HarRequestEntry): HarNormalizedTiming 
   }
 
   if (a.send !== false) {
-    addPhase(phases, { key: 'send', available: true, durationMs: t.send, startOffsetMs: offset, source: 'har-standard' });
+    addPhase(phases, { key: 'send', available: true, positionAvailable: positionKnown, durationMs: t.send, startOffsetMs: offset, source: 'har-standard' });
     offset += t.send;
     accountedMs += t.send;
   }
+  if (a.send === false) positionKnown = false;
   let responseStartOffsetMs: number | undefined;
   const sendAvailable = a.send !== false;
   const waitAvailable = a.wait !== false;
   if (a.wait !== false) {
-    addPhase(phases, { key: 'wait', available: true, positionAvailable: sendAvailable, durationMs: t.wait, startOffsetMs: offset, source: 'har-standard' });
+    addPhase(phases, { key: 'wait', available: true, positionAvailable: positionKnown && sendAvailable, durationMs: t.wait, startOffsetMs: offset, source: 'har-standard' });
     offset += t.wait;
     accountedMs += t.wait;
-    if (sendAvailable) responseStartOffsetMs = offset;
+    if (positionKnown && sendAvailable) responseStartOffsetMs = offset;
   }
+  if (!waitAvailable) positionKnown = false;
   if (a.receive !== false) {
-    addPhase(phases, { key: 'receive', available: true, positionAvailable: sendAvailable && waitAvailable, durationMs: t.receive, startOffsetMs: offset, source: 'har-standard' });
+    addPhase(phases, { key: 'receive', available: true, positionAvailable: positionKnown && sendAvailable && waitAvailable, durationMs: t.receive, startOffsetMs: offset, source: 'har-standard' });
     offset += t.receive;
     accountedMs += t.receive;
   }
+  if (a.receive === false) positionKnown = false;
 
   const totalMs = Math.max(0, entry.time || 0);
   const normalizedAccounted = Math.abs(accountedMs - totalMs) <= EPSILON_MS ? totalMs : accountedMs;
@@ -169,10 +192,11 @@ export function normalizeHarTiming(entry: HarRequestEntry): HarNormalizedTiming 
     responseStartOffsetMs: contradictory ? undefined : responseStartOffsetMs,
     hasChromeDetail: Boolean(chrome && Object.values(chrome).some(value => value !== undefined)),
     contradictory,
+    positionsComplete: positionKnown && !contradictory,
   };
 }
 
 export function getHarTimingPhase(timing: HarNormalizedTiming, key: HarDisplayTimingPhaseKey): HarNormalizedTimingPhase | undefined {
   if (timing.contradictory) return undefined;
-  return timing.phases.find(phase => phase.key === key);
+  return timing.phases.find(phase => phase.key === key && phase.attributionAvailable !== false);
 }

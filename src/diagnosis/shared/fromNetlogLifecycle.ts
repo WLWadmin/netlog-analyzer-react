@@ -100,7 +100,6 @@ function buildActionsForStage(stage: LifecycleStageName, host: string): Diagnost
       ];
     case 'proxy':
       return [
-        { role: 'user', title: '绕过代理对比', detail: '临时关闭代理或切换网络，观察是否仍慢', command: "curl -v --noproxy '*' https://example.com", platform: 'all' },
         { role: 'it', title: '检查 PAC/代理服务器负载', detail: '确认 PAC 命中与代理认证/隧道建立是否变慢' },
       ];
     case 'tls':
@@ -222,13 +221,17 @@ export function netlogLifecycleToCards(
       const dominantStage = dominantLifecycleStage?.stage || 'unknown';
       const dominantDuration = dominantLifecycleStage?.duration || 0;
       const hasDuration = typeof req.duration === 'number' && Number.isFinite(req.duration) && req.duration >= 0;
+      // A largest observed segment is not necessarily a large share of the
+      // request: missing segments can leave almost all of the total unexplained.
+      const explainsMajority = hasDuration && req.duration! > 0 && dominantDuration <= req.duration!
+        && dominantDuration / req.duration! >= 0.5;
 
       const host = hostFromUrl(req.url);
-      const category = stageToCategory(dominantStage);
+      const category = explainsMajority ? stageToCategory(dominantStage) : 'performance';
       const evidence: DiagnosticEvidence[] = [
         { label: 'URL', value: sanitizeLifecycleUrl(req.url), source: 'netlog' },
         { label: '总耗时', value: `${hasDuration ? `${req.duration!.toFixed(0)}ms` : '无可用数据'} · 覆盖 ${hasDuration ? 1 : 0}/1`, source: 'netlog' },
-        { label: '主要阶段', value: dominantLifecycleStage ? `${stageLabel(dominantStage)}（约 ${dominantDuration.toFixed(0)}ms）` : '无可用阶段数据 · 覆盖 0/1', source: 'derived' },
+        { label: '已记录最长阶段', value: dominantLifecycleStage ? `${stageLabel(dominantStage)}（约 ${dominantDuration.toFixed(0)}ms）` : '无可用阶段数据 · 覆盖 0/1', source: 'derived' },
         ...buildStageBreakdownEvidence(req),
         {
           label: 'source 链路',
@@ -244,13 +247,13 @@ export function netlogLifecycleToCards(
         category,
         severity: req.error ? 'warning' : 'info',
         confidence: 'medium',
-        title: dominantLifecycleStage ? `请求生命周期：${stageLabel(dominantStage)} 阶段耗时偏高` : '请求生命周期：无可用阶段数据',
-        conclusion: dominantLifecycleStage
+        title: explainsMajority ? `请求生命周期：${stageLabel(dominantStage)} 阶段占总耗时较多` : '请求生命周期：主要耗时阶段待确认',
+        conclusion: explainsMajority
           ? `${stageLabel(dominantStage)} 阶段耗时占比偏高，建议优先围绕该阶段补充证据与排查。该结论为启发式推断，需结合事件列表进一步确认。`
-          : '阶段耗时无可用数据，无法判断主要耗时阶段，请补充同次原始证据。',
+          : '已记录阶段不足以解释总耗时，无法判断主要耗时阶段，请补充同次原始证据。',
         scope: { type: 'single-request', summary: '影响 1 个请求', affectedRequestCount: 1 },
         evidence,
-        actions: buildActionsForStage(dominantStage, host),
+        actions: buildActionsForStage(explainsMajority ? dominantStage : 'unknown', host),
         limitations: [
           '生命周期分段为启发式规则，可能需要结合事件列表人工复核',
           '生命周期基于 source_dependency 关系追踪；如果 NetLog 缺失依赖边，底层证据可能不完整',

@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react';
-import { Card, Tag, Table } from 'antd';
+import { Button, Card, Tag, Table } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
   DashboardOutlined,
@@ -13,6 +13,7 @@ import MetricCard from '../shared/MetricCard';
 
 interface LogPerformanceTabProps {
   result: LogAnalysisResult;
+  onOpenEntry?: (entryId: string) => void;
 }
 
 interface DomainPerf {
@@ -105,7 +106,7 @@ function calculatePerformance(result: LogAnalysisResult) {
   return { overall, domainPerf, apiPerf, slowEntries };
 }
 
-const LogPerformanceTab: React.FC<LogPerformanceTabProps> = ({ result }) => {
+const LogPerformanceTab: React.FC<LogPerformanceTabProps> = ({ result, onOpenEntry }) => {
   const perf = useMemo(() => calculatePerformance(result), [result]);
 
   const metricCards = [
@@ -136,7 +137,9 @@ const LogPerformanceTab: React.FC<LogPerformanceTabProps> = ({ result }) => {
   ];
 
   const slowColumns: ColumnsType<LogEntry> = [
-    { title: 'LogID', dataIndex: 'id', key: 'id', width: 120, render: (v: string) => <code style={{ fontSize: 11, fontFamily: 'var(--font-mono)' }}>{v}</code> },
+    { title: 'LogID', dataIndex: 'id', key: 'id', width: 120, render: (v: string) => onOpenEntry
+      ? <Button size="small" type="link" onClick={() => onOpenEntry(v)} aria-label={`查看 ${v} 所属完整流程`}>{v}</Button>
+      : <code style={{ fontSize: 11, fontFamily: 'var(--font-mono)' }}>{v}</code> },
     { title: '名称', dataIndex: 'friendlyName', key: 'name', ellipsis: true, render: (v: string, r) => v || r.url },
     { title: '域名', dataIndex: 'domain', key: 'domain', width: 160, ellipsis: true },
     { title: '方法', dataIndex: 'method', key: 'method', width: 70, align: 'center', render: (v: string) => <Tag style={{ fontSize: 11, margin: 0 }}>{v}</Tag> },

@@ -1,4 +1,5 @@
 import '@testing-library/jest-dom';
+import type { ReactNode } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { parseHar } from '../../harParser';
 import HarRequestTable from './HarRequestTable';
@@ -11,6 +12,7 @@ jest.mock('@rc-component/picker/locale/en_US', () => (
 // pulled in by the unrelated Calendar component in the Ant Design barrel.
 jest.mock('antd', () => ({
   Table: jest.requireActual('antd/lib/table').default,
+  Alert: jest.requireActual('antd/lib/alert').default,
   Input: jest.requireActual('antd/lib/input').default,
   Tag: jest.requireActual('antd/lib/tag').default,
   Badge: jest.requireActual('antd/lib/badge').default,
@@ -18,10 +20,38 @@ jest.mock('antd', () => ({
   Button: jest.requireActual('antd/lib/button').default,
   Tooltip: jest.requireActual('antd/lib/tooltip').default,
   Select: jest.requireActual('antd/lib/select').default,
+  message: { success: jest.fn(), error: jest.fn() },
 }));
 
+let mockNavigationIntent: any = null;
+const mockConsumeIntent = jest.fn();
+const mockViewStates = new Map();
+const mockIsCurrentRevision = () => true;
+const mockIsFileCurrent = () => true;
 jest.mock('../../contexts/NavigationContext', () => ({
-  useNavigation: () => ({ intent: null, consumeIntent: jest.fn() }),
+  useNavigation: () => ({
+    intent: mockNavigationIntent, consumeIntent: mockConsumeIntent, viewStates: mockViewStates,
+    revision: 0, isCurrentRevision: mockIsCurrentRevision, isFileCurrent: mockIsFileCurrent,
+  }),
+}));
+jest.mock('../shared/ResponsiveRequestDetail', () => ({
+  __esModule: true,
+  default: ({
+    open,
+    ariaLabel,
+    onClose,
+    children,
+  }: {
+    open: boolean;
+    ariaLabel: string;
+    onClose(): void;
+    children: ReactNode;
+  }) => open ? (
+    <div role="dialog" aria-label={ariaLabel}>
+      <button type="button" onClick={onClose}>关闭详情</button>
+      {children}
+    </div>
+  ) : null,
 }));
 jest.mock('./HarRequestDetail', () => () => <div>Request detail</div>);
 jest.mock('./HarWaterfallCell', () => () => <div>Waterfall</div>);
@@ -60,12 +90,24 @@ beforeAll(() => {
     }),
   });
   // Width observation is not available in JSDOM.
+  const resizeCallbacks = new Set<() => void>();
   window.ResizeObserver = class {
-    constructor(callback: ResizeObserverCallback) { observedResize = () => callback([], this); }
+    private readonly notify: () => void;
+    constructor(callback: ResizeObserverCallback) {
+      this.notify = () => callback([], this);
+      resizeCallbacks.add(this.notify);
+      observedResize = () => resizeCallbacks.forEach(notify => notify());
+    }
     observe() {}
     unobserve() {}
-    disconnect() {}
+    disconnect() { resizeCallbacks.delete(this.notify); }
   };
+});
+
+beforeEach(() => {
+  mockViewStates.clear();
+  mockNavigationIntent = null;
+  mockConsumeIntent.mockClear();
 });
 
 function result(count = 2) {
@@ -189,6 +231,124 @@ it('uses the same resizable headers on the large-file virtual table path', () =>
   });
 });
 
+it('opens request detail from the keyboard and keeps the selected row after closing', () => {
+  render(<HarRequestTable result={result()} />);
+  const rows = screen.getAllByRole('row').filter(row => row.classList.contains('ant-table-row'));
+  const firstRow = rows[0];
+
+  expect(firstRow).toHaveAttribute('tabindex', '0');
+  fireEvent.keyDown(firstRow, { key: 'Enter' });
+  expect(screen.getByRole('dialog', { name: 'HAR 请求详情' })).toBeInTheDocument();
+  expect(firstRow).toHaveClass('har-request-row-selected');
+
+  fireEvent.click(screen.getByRole('button', { name: '关闭详情' }));
+  expect(screen.queryByRole('dialog', { name: 'HAR 请求详情' })).not.toBeInTheDocument();
+  expect(firstRow).toHaveClass('har-request-row-selected');
+});
+
+it('keeps column widths and list scroll when the inspector reduces available width and requests change', () => {
+  const { container } = render(<HarRequestTable result={result(40)} />);
+  const rows = screen.getAllByRole('row').filter(row => row.classList.contains('ant-table-row'));
+  const widths = () => screen.getAllByRole('separator').map(cell => cell.getAttribute('aria-valuenow'));
+  const original = widths();
+  // The body owns scrolling independently of the inspector.
+  // eslint-disable-next-line testing-library/no-container, testing-library/no-node-access
+  const body = container.querySelector<HTMLElement>('.ant-table-body')!;
+  body.scrollTop = 260;
+  body.scrollLeft = 90;
+  fireEvent.click(rows[10]);
+  const master = screen.getByLabelText('HAR 请求列表');
+  jest.spyOn(master, 'getBoundingClientRect').mockReturnValue({
+    width: 720, height: 560, x: 0, y: 0, top: 0, left: 0, bottom: 560, right: 720, toJSON: () => ({}),
+  });
+  act(() => observedResize?.());
+  fireEvent.click(rows[11]);
+  expect(widths()).toEqual(original);
+  expect(body.scrollTop).toBe(260);
+  expect(body.scrollLeft).toBe(90);
+  fireEvent.click(screen.getByRole('button', { name: '关闭详情' }));
+  expect(rows[11]).toHaveClass('har-request-row-selected');
+  expect(widths()).toEqual(original);
+  expect(body.scrollTop).toBe(260);
+});
+
+it('copies a field by click or keyboard without selecting its request', async () => {
+  const writeText = jest.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  render(<HarRequestTable result={result()} />);
+  const copy = screen.getAllByRole('button', { name: '复制Domain' })[0];
+  fireEvent.click(copy);
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith('long-subdomain.example.test'));
+  fireEvent.keyDown(copy, { key: 'Enter' });
+  await waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+  expect(screen.queryByRole('dialog', { name: 'HAR 请求详情' })).not.toBeInTheDocument();
+});
+
+it('moves the single row tab stop with arrow, Home and End keys', async () => {
+  render(<HarRequestTable result={result(3)} />);
+  const requestRows = () => screen.getAllByRole('row', { hidden: true }).filter(row => row.classList.contains('ant-table-row'));
+
+  let rows = requestRows();
+  expect(rows.map(row => row.getAttribute('tabindex'))).toEqual(['0', '-1', '-1']);
+  rows[0].focus();
+  fireEvent.keyDown(rows[0], { key: 'ArrowDown' });
+  rows = requestRows();
+  await waitFor(() => expect(rows[1]).toHaveFocus());
+  expect(rows.map(row => row.getAttribute('tabindex'))).toEqual(['-1', '0', '-1']);
+
+  fireEvent.keyDown(rows[1], { key: 'End' });
+  rows = requestRows();
+  await waitFor(() => expect(rows[2]).toHaveFocus());
+  fireEvent.keyDown(rows[2], { key: 'Home' });
+  rows = requestRows();
+  await waitFor(() => expect(rows[0]).toHaveFocus());
+  fireEvent.keyDown(rows[0], { key: 'ArrowUp' });
+  expect(requestRows()[0]).toHaveFocus();
+});
+
+it('invalidates an open request detail when the analysis result changes', () => {
+  const { rerender } = render(<HarRequestTable result={result()} />);
+  const firstRow = screen.getAllByRole('row').find(row => row.classList.contains('ant-table-row'));
+  expect(firstRow).toBeDefined();
+  fireEvent.click(firstRow!);
+  expect(screen.getByRole('dialog', { name: 'HAR 请求详情' })).toBeInTheDocument();
+
+  rerender(<HarRequestTable result={result(3)} />);
+  expect(screen.queryByRole('dialog', { name: 'HAR 请求详情' })).not.toBeInTheDocument();
+});
+
+it('opens an exact request navigation target including request id zero', () => {
+  mockNavigationIntent = {
+    id: 'intent-0',
+    tab: 'requests',
+    fileType: 'har',
+    filters: { requestId: 0 },
+  };
+
+  render(<HarRequestTable result={result()} />);
+  expect(screen.getByRole('dialog', { name: 'HAR 请求详情' })).toBeInTheDocument();
+  expect(mockConsumeIntent).toHaveBeenCalledWith('intent-0');
+});
+
+it('keeps the current selection when an exact navigation target is missing', () => {
+  const parsed = result();
+  const { rerender } = render(<HarRequestTable result={parsed} />);
+  const firstRow = screen.getAllByRole('row').find(row => row.classList.contains('ant-table-row'));
+  fireEvent.click(firstRow!);
+
+  mockNavigationIntent = {
+    id: 'intent-missing',
+    tab: 'requests',
+    fileType: 'har',
+    filters: { requestId: 999 },
+  };
+  rerender(<HarRequestTable result={parsed} />);
+
+  expect(screen.getByRole('alert')).toHaveTextContent('无法定位 HAR 请求 #999');
+  expect(screen.getByRole('dialog', { name: 'HAR 请求详情' })).toBeInTheDocument();
+  expect(firstRow).toHaveClass('har-request-row-selected');
+});
+
 it('makes optional columns resizable and retains widths when filter controls collapse', async () => {
   render(<HarRequestTable result={result()} />);
   fireEvent.click(screen.getByRole('button', { name: '更多筛选' }));
@@ -210,7 +370,7 @@ it('refits to container changes without shrinking any column below its minimum',
   const { container } = render(<HarRequestTable result={result()} />);
   // ResizeObserver measures this wrapper; no user-facing role identifies it.
   // eslint-disable-next-line testing-library/no-node-access
-  const wrapper = container.firstElementChild as HTMLElement;
+  const wrapper = screen.getByLabelText('HAR 请求列表');
   jest.spyOn(wrapper, 'getBoundingClientRect').mockReturnValue({ width: 1200 } as DOMRect);
   act(() => observedResize?.());
   const widths = () => screen.getAllByRole('separator').map(cell => Number(cell.getAttribute('aria-valuenow')));
@@ -229,3 +389,28 @@ it('refits to container changes without shrinking any column below its minimum',
   });
   expect(screen.getByText(/当前列的最小宽度超过可用空间/)).toBeInTheDocument();
 });
+
+it('keeps complete pagination and traverses the actual column sort across page boundaries', async () => {
+  // One record past the default page boundary proves paging without rendering
+  // unrelated rows in each real AntD interaction.
+  render(<HarRequestTable result={result(51)} />);
+  const mode = screen.getByRole('combobox', { name: 'HAR 列表浏览方式' });
+  fireEvent.mouseDown(mode);
+  fireEvent.click(await screen.findByText('分页浏览'));
+  expect(screen.queryByText('request-50')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByTitle('2'));
+  expect(await screen.findByText('request-50')).toBeInTheDocument();
+  expect(screen.queryByText('request-0')).not.toBeInTheDocument();
+  fireEvent.click(screen.getAllByText('Time', { selector: '.ant-table-column-title' })[0]);
+  fireEvent.click(screen.getAllByText('Time', { selector: '.ant-table-column-title' })[0]);
+  fireEvent.click(screen.getByTitle('1'));
+  const first = screen.getByRole('row', { name: /request-50/ });
+  fireEvent.keyDown(first, { key: 'ArrowDown' });
+  await waitFor(() => expect(screen.getByRole('row', { name: /request-49/ })).toHaveFocus());
+  fireEvent.keyDown(screen.getByRole('row', { name: /request-49/ }), { key: 'End' });
+  await waitFor(() => expect(screen.getByRole('row', { name: /request-0/ })).toHaveFocus());
+  fireEvent.mouseDown(mode);
+  fireEvent.click(await screen.findByText('连续滚动', { selector: '.ant-select-item-option-content' }));
+  expect(screen.getByText('request-50')).toBeInTheDocument();
+  expect(screen.getByText('request-0')).toBeInTheDocument();
+}, 15000);

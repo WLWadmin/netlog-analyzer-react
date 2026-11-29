@@ -9,6 +9,8 @@ import { useExportPreview } from '../shared/useExportPreview';
 interface HarIssueClusterListProps {
   clusters: HarIssueCluster[];
   onOpenCluster: (cluster: HarIssueCluster) => void;
+  recommendedChecks?: ReadonlyMap<number, string>;
+  onOpenRequest?: (id: number) => void;
 }
 
 const severityColor = {
@@ -17,7 +19,7 @@ const severityColor = {
   info: '#38bdf8',
 };
 
-const HarIssueClusterList: React.FC<HarIssueClusterListProps> = ({ clusters, onOpenCluster }) => {
+const HarIssueClusterList: React.FC<HarIssueClusterListProps> = ({ clusters, onOpenCluster, recommendedChecks, onOpenRequest }) => {
   const { openExportPreview, exportPreview } = useExportPreview(clusters);
   if (!clusters.length) {
     return (
@@ -49,7 +51,7 @@ const HarIssueClusterList: React.FC<HarIssueClusterListProps> = ({ clusters, onO
         {clusters.map(cluster => (
           <div
             key={cluster.id}
-            className="har-issue-cluster-row"
+            className={`har-issue-cluster-row${recommendedChecks ? ' har-issue-cluster-row--priority' : ''}`}
             style={{
               gap: 12,
               alignItems: 'center',
@@ -80,9 +82,24 @@ const HarIssueClusterList: React.FC<HarIssueClusterListProps> = ({ clusters, onO
               filename: 'har-issue-summary.txt',
               mime: 'text/plain;charset=utf-8',
               text: buildHarClusterCopyText(cluster),
+              formatLabel: 'TXT',
+              scopeLabel: `当前 HAR 问题组：${cluster.title}`,
             })}>复制摘要</Button>
             <Button size="small" type="primary" icon={<ArrowRightOutlined />} onClick={() => onOpenCluster(cluster)}>查看请求</Button>
           </div>
+          {recommendedChecks && (
+            <div className="har-issue-cluster-check">
+              <p>{cluster.userFacingSummary}</p>
+              <div className="har-issue-cluster-evidence">
+                <strong>证据：</strong>
+                {cluster.representativeRequestIds.map(id => (
+                  <Button key={id} size="small" onClick={() => onOpenRequest?.(id)}>Request #{id + 1}</Button>
+                ))}
+                <span>{cluster.evidence.find(item => item.label === '归组依据')?.value}</span>
+              </div>
+              <p><strong>推荐检查：</strong>{recommendedChecks.get(cluster.representativeRequestIds[0]) || cluster.userFacingSummary}</p>
+            </div>
+          )}
           </div>
         ))}
       </div>

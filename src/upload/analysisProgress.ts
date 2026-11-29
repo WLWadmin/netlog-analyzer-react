@@ -106,5 +106,5 @@ export function progressRatio(
   // This is workflow completion, not an ETA. Measured work advances within the
   // current phase; indivisible work stays at the phase boundary.
   const overallRatio = (phaseIndex + localRatio) / phaseCount;
-  return Math.min(0.99, Math.max(0.01, overallRatio));
+  return Math.min(0.99, Math.max(0, overallRatio));
 }

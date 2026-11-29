@@ -507,15 +507,12 @@ export function generateSuggestions(r: AnalysisResult): Suggestion[] {
   const pi = r.proxyInfo;
   if (pi.isVPN) {
     suggestions.unshift({
-      icon: '🚨',
-      title: '检测到 VPN 环境',
+      icon: 'ℹ️',
+      title: '记录到 VPN 环境线索',
       detail: '日志中检测到 VPN 使用迹象。VPN 可能改变出口、路由和解析路径，但配置存在本身不是故障证据。',
-      conclusion: '已观察到 VPN 环境。VPN 会改变出口路径，但不能仅凭配置判断它导致了当前问题；可在符合安全策略的前提下关闭后对比。',
+      conclusion: '当前记录提示 VPN 可能影响出口、路由或解析路径。是否与失败请求相关，需要核对该请求的链路证据。',
       actions: [
-        '【建议】在符合安全策略的前提下临时关闭 VPN 后重试；测试完成后恢复组织要求的 VPN 设置',
-        '记录启用/停用 VPN 时的解析结果、目标 IP 和请求结果差异',
-        '若关闭后同一请求多次稳定恢复，优先核对 VPN 路由、DNS 和访问控制；这仍不是唯一根因证明',
-        '如果必须使用 VPN，由 IT 核对配置并提供合规修复方案',
+        '记录复现时的网络环境和失败请求标识，由 IT 核对 VPN 路由、DNS 和访问控制',
       ],
       category: 'proxy',
       severity: 'info',
@@ -524,13 +521,11 @@ export function generateSuggestions(r: AnalysisResult): Suggestion[] {
     suggestions.unshift({
       icon: '⚠️',
       title: '检测到代理服务器配置',
-      detail: `当前配置了代理（模式: ${pi.proxyType}，服务器: ${pi.proxyList.join(', ')}）。这是环境事实，只有代理类错误、PAC/CONNECT 失败或受控对比才能提高关联置信度。`,
-      conclusion: '已观察到代理配置。配置存在不等于代理故障；只有代理类 net_error、PAC/CONNECT 失败或开关对比结果才能提高关联置信度。',
+      detail: `当前代理模式为 ${pi.proxyType || '未知'}，记录到 ${pi.proxyList.length} 个代理端点。`,
+      conclusion: '当前观察到代理配置。先核对失败请求的代理选择、认证和 CONNECT 证据，确认代理是否参与失败链路。',
       actions: [
         '记录代理模式、代理端点和 PAC 对问题域名的返回结果',
         '查看是否存在代理类 net_error、认证失败或 CONNECT 隧道失败',
-        '在符合组织安全策略的前提下做直连/代理对照，记录同一请求结果，测试完成后恢复原代理设置',
-        '若直连多次稳定恢复，优先核对 PAC、代理认证、CONNECT 和白名单；只提高代理路径关联置信度',
       ],
       category: 'proxy',
       severity: 'info',
@@ -775,13 +770,12 @@ export function generateNextStepInfo(r: AnalysisResult): NextStepInfo[] {
   if (r.proxyInfo.hasProxy || r.proxyInfo.isVPN) {
     steps.push({
       category: '🔀 代理/VPN 排查',
-      description: '检测到代理/VPN 配置，需要进一步确认其影响：',
+      description: '存在代理配置或 VPN 线索，需结合失败请求的 Source Chain 核对：',
       items: [
-        `当前代理模式: ${r.proxyInfo.proxyType || '未知'}，代理服务器: ${r.proxyInfo.proxyList.join(', ') || '未知'}`,
-        '在符合组织策略的前提下临时关闭代理/VPN 后对比，测试完成后恢复原设置',
+        `当前代理模式: ${r.proxyInfo.proxyType || '未知'}，记录到 ${r.proxyInfo.proxyList.length} 个代理端点`,
         '检查 PAC 脚本是否正确配置了 Bypass 列表',
         '查看 PAC 选择、代理连接、认证和 CONNECT 隧道事件',
-        '若关闭后同一请求多次稳定恢复，优先核对 PAC、CONNECT、路由和 DNS；仍不直接确认唯一根因',
+        '将受管代理的策略和日志交由 IT 核验',
       ],
     });
   }
@@ -844,9 +838,8 @@ export function generateChecklist(r: AnalysisResult): CheckItem[] {
       category: '🔀 代理/VPN 排查',
       items: [
         { label: '检查代理配置', description: `当前代理: ${r.proxyInfo.proxyList.join(', ') || '未知'}，模式: ${r.proxyInfo.proxyType || '未知'}`, checked: false },
-        { label: '尝试关闭代理', description: 'Mac: 系统偏好设置 → 网络 → 高级 → 代理 | Windows: 设置 → 网络和 Internet → 代理', checked: false },
         { label: '检查 PAC 脚本', description: r.proxyInfo.pacUrl ? `PAC 地址: ${r.proxyInfo.pacUrl}` : '检查是否配置了 PAC 自动代理脚本', checked: false },
-        { label: '对比直连测试', description: '关闭代理/VPN 后重新访问；若恢复则优先核对 PAC、CONNECT、路由和 DNS，测试后恢复原设置', checked: false },
+        { label: '核对请求路径', description: '在失败请求的 Source Chain 中确认代理选择、认证和 CONNECT 结果，受管策略交由 IT 核验', checked: false },
       ],
     });
   }
@@ -905,14 +898,14 @@ function uniqueAffectedDomains(r: AnalysisResult): string[] {
 }
 
 function buildUserFacingReason(r: AnalysisResult, suggestions: Suggestion[]): string {
-  if (r.proxyInfo.isVPN || r.proxyInfo.hasProxy) {
-    return '当前环境记录到 VPN / 代理配置；这是路径背景，是否影响请求仍需结合代理错误或开关对比。';
-  }
   if (r.failedDomains.length > 0) {
     return '存在失败请求；应先按每个请求的 net_error 和 source chain 区分解析、连接、TLS、代理或协议阶段。';
   }
   if (r.slowRequests.length > 0) {
     return '存在慢请求；需要按请求生命周期区分浏览器排队、网络阶段、响应等待和下载阶段。';
+  }
+  if (r.proxyInfo.isVPN || r.proxyInfo.hasProxy) {
+    return '当前环境记录到代理配置或 VPN 线索。是否与失败相关，需要核对同一请求的代理选择和终态错误。';
   }
   if (suggestions[0]?.conclusion) {
     return suggestions[0].conclusion;
@@ -925,7 +918,7 @@ function buildImmediateActions(r: AnalysisResult): string[] {
   const hasConnectionReset = r.connectionFailures.some(failure => failure.error === -101)
     || r.failedDomains.some(domain => domain.errorCodes.includes(-101));
   if (r.proxyInfo.isVPN || r.proxyInfo.hasProxy) {
-    actions.push('在符合组织安全策略的前提下做 VPN / 代理开关对比，记录同一请求结果，测试完成后恢复原设置。');
+    actions.push('如有失败请求，沿该请求的 Source Chain 核对代理选择和终态错误；受管代理由 IT 核验。');
   }
   if (hasConnectionReset) {
     actions.push(`检查 ${CONNECTION_RESET_SECURITY_EXAMPLES} 和防火墙的拦截日志、域名/IP/端口白名单；这些只是排查范围，不代表已确认拦截。`);
@@ -958,7 +951,7 @@ function extraActionsForIpConclusion(conclusion: IpRoutingConclusion): string[] 
   const text = `${conclusion.title} ${conclusion.detail}`;
   if (text.includes('跨境')) {
     return [
-      '记录 VPN / 代理开关前后的出口、目标 IP 和同一请求结果。',
+      '记录复现时的 VPN / 代理状态、出口、目标 IP 和请求结果。',
       '确认该地域/线路是否符合 CDN 或业务调度预期，并补充 MTR/traceroute。',
     ];
   }

@@ -12,7 +12,20 @@ import type {
 
 export type TraceUploadHint = 'trace' | 'json-auto';
 
+/** Internal control identity; the public Workbench DTO and revision remain unchanged. */
+export interface TraceSourceOperation {
+  requestId: string;
+  sourceToken: string;
+  sessionId: string;
+  sessionRevision: number;
+}
+
 export type TraceWorkerRequest =
+  | {
+      type: 'commit-workbench-source' | 'cancel-workbench-source';
+      taskId: string;
+      operation: TraceSourceOperation;
+    }
   | {
       type: 'inspect-trace-upload';
       taskId: string;
@@ -42,6 +55,11 @@ export type TraceWorkerRequest =
     };
 
 export type TraceWorkerResponse =
+  | {
+      type: 'workbench-source-ready' | 'workbench-source-settled';
+      taskId: string;
+      operation: TraceSourceOperation;
+    }
   | {
       type: 'trace-progress';
       taskId: string;

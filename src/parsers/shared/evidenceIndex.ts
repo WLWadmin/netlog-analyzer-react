@@ -67,7 +67,7 @@ export function buildEventIndex(events: ParsedEvent[]): EventIndex {
 
     rows[i] = {
       ...e,
-      originalIndex: i,
+      originalIndex: e.originalEventId ?? i,
       paramsPreview: buildParamsPreview(params),
       // 默认轻量索引只覆盖常见字段，不再默认做任意 params 全文搜索。
       // 全量 params 搜索后续通过高级搜索或 Worker 搜索恢复。

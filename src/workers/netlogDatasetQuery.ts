@@ -1,6 +1,7 @@
 import type { CompactEventIndex } from './netlogDatasetIndexer';
 import type { NetlogIndexableFile } from './netlogDatasetIndexer';
 import { numericColumnAt } from './chunkedNumericColumn';
+import type { QualityScanFacts } from '../parsers/shared/fileQuality';
 
 export interface QueryNetlogEventsPayload {
   analysisId: string;
@@ -17,11 +18,14 @@ export interface QueryNetlogEventsPayload {
   startTime?: number;
   endTime?: number;
   searchText?: string;
+  /** Original event ordinal, distinct from source.id. */
+  eventId?: number;
   rawSearchScanLimit?: number;
   rawSearchTimeLimitMs?: number;
 }
 
 export interface NetlogEventRow {
+  quarantined?: boolean;
   eventId: number;
   time: number;
   typeId: number;
@@ -37,6 +41,8 @@ export interface NetlogEventRow {
 }
 
 export interface QueryNetlogEventsResult {
+  state?: 'complete' | 'partial';
+  coverage?: QualityScanFacts;
   analysisId: string;
   timeTickOffset?: number;
   page: number;
@@ -192,6 +198,11 @@ function selectCandidateEventIds(
 }
 
 function matches(index: CompactEventIndex, eventId: number, query: QueryNetlogEventsPayload, sourceChain?: Set<number>): boolean {
+  if (numericColumnAt(index.flags, eventId) === 2) {
+    return query.typeId === undefined && query.sourceId === undefined && !sourceChain
+      && query.sourceTypeId === undefined && !query.typeName && !query.sourceTypeName
+      && query.phase === undefined && !query.errorOnly && query.startTime === undefined && query.endTime === undefined;
+  }
   const typeId = numericColumnAt(index.typeId, eventId) || 0;
   const sourceId = numericColumnAt(index.sourceId, eventId) || 0;
   const sourceTypeId = numericColumnAt(index.sourceTypeId, eventId) || 0;
@@ -217,19 +228,21 @@ function phaseName(phase: number): string {
 }
 
 function toRow(index: CompactEventIndex, eventId: number): NetlogEventRow {
+  const quarantined = numericColumnAt(index.flags, eventId) === 2;
   const typeId = numericColumnAt(index.typeId, eventId) || 0;
   const sourceTypeId = numericColumnAt(index.sourceTypeId, eventId) || 0;
   const phase = numericColumnAt(index.phase, eventId) || 0;
   return {
+    ...(quarantined ? { quarantined: true } : {}),
     eventId,
-    time: numericColumnAt(index.time, eventId) || 0,
+    time: quarantined ? NaN : numericColumnAt(index.time, eventId) ?? 0,
     typeId,
-    typeName: index.eventTypeNames?.[typeId] || `UNKNOWN_${typeId}`,
-    sourceId: numericColumnAt(index.sourceId, eventId) || 0,
+    typeName: quarantined ? '未知（隔离事件）' : index.eventTypeNames?.[typeId] || `UNKNOWN_${typeId}`,
+    sourceId: quarantined ? NaN : numericColumnAt(index.sourceId, eventId) || 0,
     sourceTypeId,
-    sourceTypeName: index.sourceTypeNames?.[sourceTypeId] || (sourceTypeId ? `UNKNOWN_SRC_${sourceTypeId}` : 'UNKNOWN_SRC'),
+    sourceTypeName: quarantined ? '未知' : index.sourceTypeNames?.[sourceTypeId] || (sourceTypeId ? `UNKNOWN_SRC_${sourceTypeId}` : 'UNKNOWN_SRC'),
     phase,
-    phaseName: phaseName(phase),
+    phaseName: quarantined ? '未知' : phaseName(phase),
     hasError: numericColumnAt(index.flags, eventId) === 1,
     byteStart: numericColumnAt(index.byteStart, eventId) || 0,
     byteEnd: numericColumnAt(index.byteEnd, eventId) || 0,
@@ -254,6 +267,12 @@ export function queryNetlogEvents(index: CompactEventIndex, query: QueryNetlogEv
   const pageSize = Math.min(500, Math.max(1, query.pageSize || 100));
   const start = (page - 1) * pageSize;
   const rows: NetlogEventRow[] = [];
+  const completeness = { state: 'complete' as const, coverage: index.qualityReport?.assessment?.facts };
+  if (query.eventId !== undefined) {
+    const found = Number.isInteger(query.eventId) && query.eventId >= 0 && query.eventId < index.count;
+    return { analysisId: query.analysisId, timeTickOffset: index.timeTickOffset, page: 1, pageSize, total: found ? 1 : 0,
+      rows: found ? [toRow(index, query.eventId)] : [], ...completeness };
+  }
   if (!hasStructuredRawSearchFilter(query)) {
     const end = Math.min(index.count, start + pageSize);
     for (let eventId = start; eventId < end; eventId += 1) {
@@ -266,6 +285,7 @@ export function queryNetlogEvents(index: CompactEventIndex, query: QueryNetlogEv
       pageSize,
       total: index.count,
       rows,
+      ...completeness,
     };
   }
   let total = 0;
@@ -289,6 +309,7 @@ export function queryNetlogEvents(index: CompactEventIndex, query: QueryNetlogEv
     pageSize,
     total,
     rows,
+    ...completeness,
   };
 }
 
@@ -303,7 +324,8 @@ async function rawEventMatches(file: NetlogIndexableFile, index: CompactEventInd
 export async function queryNetlogEventsWithRawSearch(
   file: NetlogIndexableFile,
   index: CompactEventIndex,
-  query: QueryNetlogEventsPayload
+  query: QueryNetlogEventsPayload,
+  signal?: AbortSignal,
 ): Promise<QueryNetlogEventsResult> {
   const searchText = query.searchText?.trim().toLowerCase();
   if (!searchText) return queryNetlogEvents(index, query);
@@ -324,6 +346,10 @@ export async function queryNetlogEventsWithRawSearch(
   const candidateCount = candidates?.length ?? index.count;
 
   for (let candidateId = 0; candidateId < candidateCount; candidateId += 1) {
+    // Yield even when structured conditions exclude all candidates so cancellation
+    // controls can run without retaining a second index or result collection.
+    if (candidateId > 0 && candidateId % 128 === 0) await new Promise<void>(resolve => setTimeout(resolve, 0));
+    if (signal?.aborted) throw new Error('Worker task cancelled');
     const eventId = candidates?.[candidateId] ?? candidateId;
     if (!matches(index, eventId, query, sourceChain)) continue;
     if (scanned >= scanLimit) {
@@ -335,7 +361,11 @@ export async function queryNetlogEventsWithRawSearch(
       break;
     }
     scanned += 1;
-    if (!(await rawEventMatches(file, index, eventId, searchText))) continue;
+    // A Blob read is not abortable. Keep its dataset lease until it settles,
+    // then stop before another read; never acknowledge a released active read.
+    const hit = await rawEventMatches(file, index, eventId, searchText);
+    if (signal?.aborted) throw new Error('Worker task cancelled');
+    if (!hit) continue;
     if (total >= start && rows.length < pageSize) {
       rows.push(toRow(index, eventId));
     }
@@ -353,5 +383,7 @@ export async function queryNetlogEventsWithRawSearch(
     scanLimitHit,
     timeLimitHit,
     hasMoreMatchesUnknown: scanLimitHit || timeLimitHit,
+    state: scanLimitHit || timeLimitHit ? 'partial' : 'complete',
+    coverage: index.qualityReport?.assessment?.facts,
   };
 }

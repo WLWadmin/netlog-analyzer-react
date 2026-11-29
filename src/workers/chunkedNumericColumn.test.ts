@@ -7,6 +7,15 @@ import {
 } from './chunkedNumericColumn';
 
 describe('ChunkedNumericColumn', () => {
+  it('budget preflight follows the real 65536-item capacity step', () => {
+    const allocations: number[] = [];
+    const column = new ChunkedNumericColumn(Float64Array, 65536, bytes => allocations.push(bytes));
+    for (let i = 0; i < 65536; i++) column.push(i);
+    expect(allocations).toEqual([524288]);
+    column.push(65536);
+    expect(allocations).toEqual([524288, 524288]);
+    expect(column.getChunks().reduce((n, chunk) => n + chunk.byteLength, 0)).toBe(1048576);
+  });
   it('跨 chunk 保留顺序、随机访问和查找语义', () => {
     const column = new ChunkedNumericColumn(Uint32Array, 2);
 

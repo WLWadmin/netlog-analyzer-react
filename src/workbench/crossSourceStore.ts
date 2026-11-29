@@ -562,6 +562,8 @@ export class CrossSourceStore {
     kind: 'har' | 'netlog',
     file: File,
     replacedSourceId?: string,
+    beforeCommit: () => Promise<boolean> = async () => true,
+    isCurrent: () => boolean = () => true,
   ): Promise<{
     operation: 'added' | 'replaced';
     revokedEdgeCount: number;
@@ -586,7 +588,8 @@ export class CrossSourceStore {
     try {
       const text = await readFileText(file);
       const json = JSON.parse(text) as unknown;
-      const sourceId = `${kind}:${++this.sourceSequence}`;
+      // A discarded candidate must not consume the next successful source ID.
+      const sourceId = `${kind}:${this.sourceSequence + 1}`;
       let record: SourceRecord;
       if (kind === 'har') {
         const parsed = parseHar(json);
@@ -635,6 +638,10 @@ export class CrossSourceStore {
           facts: netlogFacts(sourceId, parsed),
         };
       }
+      if (!await beforeCommit() || !isCurrent()) {
+        record.facts.length = 0;
+        throw new Error('Source candidate no longer has commit permission');
+      }
       const revokedEdgeCount = replacedSourceId
         ? this.edges.filter(edge => edge.edgeId.includes(replacedSourceId)).length
         : 0;
@@ -645,6 +652,7 @@ export class CrossSourceStore {
         : 0;
       if (replacedSourceId) this.sources.delete(replacedSourceId);
       this.sources.set(sourceId, record);
+      this.sourceSequence += 1;
       this.sourceRevision += 1;
       this.rebuild();
       return {

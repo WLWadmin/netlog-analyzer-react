@@ -34,8 +34,6 @@ export interface NetlogExpertEvidencePackageInput {
   generatedAt?: Date;
 }
 
-const MAX_ROWS = 10;
-
 export function buildNetlogExpertEvidencePackage(input: NetlogExpertEvidencePackageInput): string {
   const { result } = input;
   const lines: string[] = [];
@@ -94,8 +92,8 @@ function addOverview(lines: string[], result: AnalysisResult) {
 
 function addRequestEvidence(lines: string[], result: AnalysisResult) {
   lines.push('## 失败和慢请求摘要');
-  lines.push('### 失败域名 Top');
-  addTable(lines, ['域名', '次数', '错误码', 'IP', '样例 URL'], result.failedDomains.slice(0, MAX_ROWS).map(domain => [
+  lines.push('### 失败域名');
+  addTable(lines, ['域名', '次数', '错误码', 'IP', '样例 URL'], result.failedDomains.map(domain => [
     domain.domain,
     domain.count,
     domain.errorCodes.join(', ') || '-',
@@ -104,14 +102,13 @@ function addRequestEvidence(lines: string[], result: AnalysisResult) {
   ]));
   lines.push('');
 
-  lines.push('### 请求证据 Top');
+  lines.push('### 请求证据');
   const requests = result.urlRequests
     .filter(req => req.error !== undefined || (req.duration || 0) >= 3000)
     .sort((a, b) => {
       if ((a.error !== undefined) !== (b.error !== undefined)) return a.error !== undefined ? -1 : 1;
       return (b.duration || 0) - (a.duration || 0);
-    })
-    .slice(0, MAX_ROWS);
+    });
   addTable(lines, ['sourceId', '方法', '状态/错误', '耗时(ms)', '协议', 'URL'], requests.map(req => [
     req.id,
     req.method,
@@ -136,8 +133,8 @@ function addDnsSection(lines: string[], state?: DnsStateView) {
     ['证据缺口', state.evidenceGaps.join('; ') || '-'],
   ]);
   lines.push('');
-  lines.push('### DNS 错误样例');
-  addTable(lines, ['eventId', 'sourceId', 'host', 'queryType', 'error'], state.dnsErrors.slice(0, MAX_ROWS).map(item => [
+  lines.push('### DNS 错误');
+  addTable(lines, ['eventId', 'sourceId', 'host', 'queryType', 'error'], state.dnsErrors.map(item => [
     item.eventId ?? '-',
     item.sourceId ?? '-',
     item.host,
@@ -178,8 +175,8 @@ function addSocketsSection(lines: string[], state?: SocketsStateView) {
     ['证据缺口', state.evidenceGaps.join('; ') || '-'],
   ]);
   lines.push('');
-  lines.push('### Socket 错误样例');
-  addTable(lines, ['eventId', 'sourceId', 'type', 'peerAddress', 'error'], state.errors.slice(0, MAX_ROWS).map(item => [
+  lines.push('### Socket 错误');
+  addTable(lines, ['eventId', 'sourceId', 'type', 'peerAddress', 'error'], state.errors.map(item => [
     item.eventId,
     item.sourceId,
     item.typeName,
@@ -255,8 +252,8 @@ function addAltSvcSection(lines: string[], state?: AltSvcStateView) {
     ['证据缺口', state.evidenceGaps.join('; ') || '-'],
   ]);
   lines.push('');
-  lines.push('### Alternative 样例');
-  addTable(lines, ['key', 'host/origin', 'protocol', 'alternative', 'broken', 'eventId'], state.alternatives.slice(0, MAX_ROWS).map(item => [
+  lines.push('### Alternatives');
+  addTable(lines, ['key', 'host/origin', 'protocol', 'alternative', 'broken', 'eventId'], state.alternatives.map(item => [
     item.key,
     item.host || item.origin || '-',
     item.protocol || '-',
@@ -300,8 +297,8 @@ function addReportingSection(lines: string[], state?: ReportingStateView) {
     ['证据缺口', state.evidenceGaps.join('; ') || '-'],
   ]);
   lines.push('');
-  lines.push('### Reporting Endpoint 样例');
-  addTable(lines, ['key', 'origin', 'group', 'endpoint', 'upload', 'failure', 'eventId'], state.endpoints.slice(0, MAX_ROWS).map(item => [
+  lines.push('### Reporting Endpoints');
+  addTable(lines, ['key', 'origin', 'group', 'endpoint', 'upload', 'failure', 'eventId'], state.endpoints.map(item => [
     item.key,
     item.origin || '-',
     item.group || '-',
@@ -317,32 +314,36 @@ function addReportingSection(lines: string[], state?: ReportingStateView) {
 function addTimelineSection(lines: string[], state?: TimelineStateView) {
   lines.push('## Timeline State');
   if (!state) return addMissingState(lines);
-  const eventCount = state.selection?.eventCount ?? state.buckets.reduce((sum, bucket) => sum + bucket.eventCount, 0);
-  const hasTimeRange = eventCount > 0 && Number.isFinite(state.timeRange.start) && Number.isFinite(state.timeRange.end);
+  const hasTimeRange = state.timeRange.available
+    && Number.isFinite(state.timeRange.start)
+    && Number.isFinite(state.timeRange.end);
   addTable(lines, ['项目', '值'], [
     ['时间范围', hasTimeRange ? `${state.timeRange.start} - ${state.timeRange.end}` : '无可用数据'],
     ['持续时间(ms)', hasTimeRange && Number.isFinite(state.timeRange.duration) ? state.timeRange.duration : '无可用数据'],
-    ['Bucket 大小(ms)', state.bucketSizeMs],
+    ['有效时间事件', state.timeCoverage.timedEventCount],
+    ['缺失时间事件', state.timeCoverage.untimedEventCount],
+    ['Bucket 大小(ms)', hasTimeRange ? state.bucketSizeMs : '无可用数据'],
     ['Bucket 数', state.buckets.length],
     ['错误事件样例', state.notableEvents.length],
     ['证据缺口', state.evidenceGaps.join('; ') || '-'],
   ]);
   lines.push('');
-  lines.push('### 错误密度 Bucket Top');
+  lines.push('### 错误密度 Buckets');
   addTable(lines, ['bucket', 'start', 'end', 'events', 'errors'], state.buckets
     .filter(bucket => bucket.errorCount > 0)
     .sort((a, b) => b.errorCount - a.errorCount || b.eventCount - a.eventCount)
-    .slice(0, MAX_ROWS)
     .map(bucket => [bucket.index, bucket.start, bucket.end, bucket.eventCount, bucket.errorCount]));
   lines.push('');
-  lines.push('### Source Activity Top');
-  addTable(lines, ['sourceId', 'sourceType', 'events', 'errors', 'eventRange', 'timeRange'], state.sourceActivity.slice(0, MAX_ROWS).map(item => [
+  lines.push('### Source Activity');
+  addTable(lines, ['sourceId', 'sourceType', 'events', 'errors', 'eventRange', 'timeRange'], state.sourceActivity.map(item => [
     item.sourceId,
     item.sourceTypeName,
     item.eventCount,
     item.errorCount,
     `${item.firstEventId} - ${item.lastEventId}`,
-    `${item.firstTime} - ${item.lastTime}`,
+    item.firstTime === undefined || item.lastTime === undefined
+      ? '无可用数据'
+      : `${item.firstTime} - ${item.lastTime}`,
   ]));
   lines.push('');
 }
@@ -357,7 +358,7 @@ function addModulesSection(lines: string[], state?: ModulesStateView) {
     ['证据缺口', state.evidenceGaps.join('; ') || '-'],
   ]);
   lines.push('');
-  addTable(lines, ['key', 'name', 'category', 'events', 'errors', 'eventId'], state.modules.slice(0, MAX_ROWS).map(item => [
+  addTable(lines, ['key', 'name', 'category', 'events', 'errors', 'eventId'], state.modules.map(item => [
     item.key,
     item.name || '-',
     item.category,
@@ -384,7 +385,7 @@ function addPrerenderSection(lines: string[], state?: PrerenderStateView) {
     ['证据缺口', state.evidenceGaps.join('; ') || '-'],
   ]);
   lines.push('');
-  addTable(lines, ['sourceId', 'kind', 'sourceType', 'events', 'errors', 'urls', 'eventId'], state.activities.slice(0, MAX_ROWS).map(item => [
+  addTable(lines, ['sourceId', 'kind', 'sourceType', 'events', 'errors', 'urls', 'eventId'], state.activities.map(item => [
     item.sourceId,
     item.kind,
     item.sourceTypeName,
@@ -410,8 +411,8 @@ function addImpactTable(
     error?: number | string;
   }>
 ) {
-  lines.push('### 影响摘要 Top');
-  addTable(lines, ['eventId', 'sourceId', 'kind', 'requestScoped', 'error', 'summary'], impacts.slice(0, MAX_ROWS).map(item => [
+  lines.push('### 影响摘要');
+  addTable(lines, ['eventId', 'sourceId', 'kind', 'requestScoped', 'error', 'summary'], impacts.map(item => [
     item.eventId ?? '-',
     item.sourceId ?? item.sessionSourceId ?? item.streamSourceId ?? '-',
     item.kind,

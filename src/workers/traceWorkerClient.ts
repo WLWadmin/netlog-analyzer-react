@@ -21,5 +21,5 @@ export function inspectTraceUploadInWorker(
   options: TraceWorkerOptions,
 ): TraceWorkerTask {
   const task = createTraceWorkerTask(file, options, defaultWorkerFactory);
-  return replaceActiveTraceWorkerTask(task);
+  return replaceActiveTraceWorkerTask(task, options.ownerId, options.intakeTaskId);
 }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Card, Input, Tag, Tooltip, Badge, Empty, Select, Table } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
@@ -12,9 +12,11 @@ import { SOURCE_CHAIN_PREVIEW_COUNT, SOURCE_CHAIN_SLOW_MS } from '../../constant
 import { getNetlogSourceChainDetailInWorker, getNetlogSourceChainInWorker } from '../../workers/workerClient';
 import type { NetlogEventRow } from '../../workers/netlogDatasetQuery';
 import type { NetlogSourceChainDetailView, NetlogSourceChainEdgeView, NetlogSourceChainNodeView, NetlogSourceChainView } from '../../workers/netlogDatasetViews';
+import { useFileViewPosition, useFileViewState } from '../../contexts/useFileViewState';
 
 interface DatasetSourceChainViewerProps {
   analysisId: string;
+  result?: object;
   onNavigateToSource?: (sourceId: number) => void;
 }
 
@@ -30,15 +32,18 @@ const SOURCE_TYPE_COLORS: Record<string, string> = {
   SSL_CONNECT_JOB: '#eab308',
 };
 
-export default function DatasetSourceChainViewer({ analysisId, onNavigateToSource }: DatasetSourceChainViewerProps) {
+export default function DatasetSourceChainViewer({ analysisId, result, onNavigateToSource }: DatasetSourceChainViewerProps) {
+  const owner = useMemo(() => result ?? { analysisId }, [result, analysisId]);
+  const containerRef = useRef<HTMLDivElement>(null);
+  useFileViewPosition(owner, 'netlog-source-chain', containerRef);
   const [view, setView] = useState<NetlogSourceChainView | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [search, setSearch] = useState('');
-  const [filterType, setFilterType] = useState<'all' | 'error' | 'slow'>('all');
-  const [expandedChain, setExpandedChain] = useState<number | null>(null);
+  const [search, setSearch] = useFileViewState(owner, 'netlog-source-chain', 'search', '');
+  const [filterType, setFilterType] = useFileViewState<'all' | 'error' | 'slow'>(owner, 'netlog-source-chain', 'filter', 'all');
+  const [expandedChain, setExpandedChain] = useFileViewState<number | null>(owner, 'netlog-source-chain', 'expanded', null);
   const [detail, setDetail] = useState<NetlogSourceChainDetailView | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
-  const [detailPage, setDetailPage] = useState(1);
+  const [detailPage, setDetailPage] = useFileViewState(owner, 'netlog-source-chain', 'page', 1);
   const [detailLoading, setDetailLoading] = useState(false);
 
   useEffect(() => {
@@ -58,12 +63,13 @@ export default function DatasetSourceChainViewer({ analysisId, onNavigateToSourc
   }, [analysisId]);
 
   useEffect(() => {
-    if (!expandedChain) {
+    if (expandedChain === null) {
       setDetail(null);
       setDetailError(null);
       return;
     }
     let cancelled = false;
+    setDetail(null);
     setDetailLoading(true);
     setDetailError(null);
     getNetlogSourceChainDetailInWorker({ analysisId, sourceId: expandedChain, page: detailPage, pageSize: 20 })
@@ -86,7 +92,9 @@ export default function DatasetSourceChainViewer({ analysisId, onNavigateToSourc
     return chains.filter(chain => {
       if (filterType === 'error' && !chain.hasError) return false;
       if (filterType === 'slow' && chain.duration <= SOURCE_CHAIN_SLOW_MS) return false;
-      if (search && !chain.url.toLowerCase().includes(search.toLowerCase())) return false;
+      const keyword = search.trim().toLowerCase();
+      if (keyword && !chain.url.toLowerCase().includes(keyword)
+        && !chain.path.some(node => `source#${node.id}`.includes(keyword))) return false;
       return true;
     });
   }, [view, filterType, search]);
@@ -125,7 +133,7 @@ export default function DatasetSourceChainViewer({ analysisId, onNavigateToSourc
   }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+    <div ref={containerRef} tabIndex={-1} style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       {view.evidenceGaps?.length ? (
         <Alert
           type="info"
@@ -233,7 +241,12 @@ function ChainCard({
         background: chain.hasError ? 'rgba(239, 68, 68, 0.02)' : 'var(--bg-surface)',
       }}
     >
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }} onClick={onToggle}>
+      <div role="button" tabIndex={0} aria-expanded={expanded}
+        aria-label={`展开链路 source#${chain.rootId}`}
+        style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }} onClick={onToggle}
+        onKeyDown={event => {
+          if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onToggle(); }
+        }}>
         <ApartmentOutlined style={{ color: '#6366f1', fontSize: 14 }} />
         <Tooltip title={chain.url}>
           <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-primary)', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -294,7 +307,7 @@ function ChainDetail({
   const eventColumns: ColumnsType<NetlogEventRow> = [
     { title: 'eventId', dataIndex: 'eventId', width: 90 },
     { title: 'typeName', dataIndex: 'typeName', ellipsis: true },
-    { title: 'source', width: 180, render: (_, row) => <span>{row.sourceTypeName}#{row.sourceId}</span> },
+    { title: 'source', width: 180, render: (_, row) => <span>{row.quarantined ? '未知（隔离事件）' : `${row.sourceTypeName}#${row.sourceId}`}</span> },
     { title: 'phase', dataIndex: 'phaseName', width: 120 },
     { title: 'byte range', width: 170, render: (_, row) => <span>{row.byteStart}-{row.byteEnd}</span> },
   ];

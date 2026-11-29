@@ -18,6 +18,7 @@ export interface TimelineInteractionSnapshot {
 export interface TimelineHistoryEntry {
   viewport: TimelineRange;
   selection?: TimelineRange;
+  cursorUs?: number;
   selectedEventId?: string;
   highlightedEntityId?: string;
   drawerOpen: boolean;
@@ -158,6 +159,7 @@ export class TimelineInteractionStore {
     this.history.push({
       viewport: this.snapshot.viewport,
       selection: this.snapshot.selection,
+      cursorUs: this.snapshot.cursorUs,
       selectedEventId: this.snapshot.selectedEventId,
       highlightedEntityId: this.snapshot.highlightedEntityId,
       drawerOpen: context.drawerOpen,
@@ -176,6 +178,7 @@ export class TimelineInteractionStore {
       ...this.snapshot,
       viewport: previous.viewport,
       selection: previous.selection,
+      cursorUs: previous.cursorUs,
       selectedEventId: previous.selectedEventId,
       highlightedEntityId: previous.highlightedEntityId,
     });

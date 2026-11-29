@@ -1,7 +1,7 @@
 .result-workbench-shell {
   display: grid;
-  grid-template-columns: 220px minmax(0, 1fr);
-  min-height: calc(100vh - 61px);
+  grid-template-columns: 196px minmax(0, 1fr);
+  min-height: calc(100vh - var(--result-sticky-top, 112px));
   background: var(--workbench-canvas);
 }
 
@@ -11,11 +11,11 @@
 
 .result-workbench-sidebar {
   position: sticky;
-  top: 61px;
+  top: var(--result-sticky-top, 112px);
   align-self: start;
-  height: calc(100vh - 61px);
+  height: calc(100vh - var(--result-sticky-top, 112px));
   overflow-y: auto;
-  padding: 14px 11px;
+  padding: 12px 11px;
   background: var(--workbench-sidebar);
   border-right: 1px solid var(--workbench-border);
 }
@@ -31,7 +31,7 @@
   padding: 0;
   color: var(--text-secondary);
   background: transparent;
-  border: 1px solid var(--workbench-border-strong);
+  border: 1px solid transparent;
   border-radius: var(--radius-control);
   cursor: pointer;
 }
@@ -39,34 +39,27 @@
 .result-workbench-toggle:hover {
   color: var(--text-primary);
   background: var(--bg-hover);
-  border-color: var(--accent-blue);
+  border-color: var(--workbench-border);
 }
 
 .result-workbench-identity {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   min-width: 0;
-  padding: 10px;
+  padding: 6px 8px;
   background: var(--workbench-surface);
   border: 1px solid var(--workbench-border);
   border-radius: var(--radius-card);
 }
 
-.result-workbench-identity__mark {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
+.result-workbench-identity .file-format-icon {
   justify-content: center;
-  width: 28px;
-  height: 28px;
-  color: var(--accent-blue);
-  font-family: var(--font-mono);
-  font-size: 12px;
-  font-weight: 700;
-  background: var(--accent-blue-soft);
-  border: 1px solid var(--accent-blue-border);
-  border-radius: 7px;
+  width: 26px;
+  height: 26px;
+  background: color-mix(in srgb, currentColor 11%, var(--workbench-surface));
+  border-radius: 6px;
+  font-size: 15px;
 }
 
 .result-workbench-identity__copy {
@@ -116,7 +109,7 @@
   align-items: center;
   gap: 8px;
   width: 100%;
-  min-height: 38px;
+  min-height: 40px;
   padding: 0 9px;
   color: var(--text-secondary);
   text-align: left;
@@ -132,10 +125,10 @@
 }
 
 .result-workbench-nav-group nav button.is-active {
-  color: var(--accent-blue-strong);
+  color: var(--color-primary);
   font-weight: 600;
-  background: var(--accent-blue-soft);
-  border-color: var(--accent-blue-border);
+  background: var(--color-primary-soft);
+  border-color: var(--color-primary-border);
 }
 
 .result-workbench-nav-icon {
@@ -158,15 +151,38 @@
   font-size: 9px;
 }
 
+.result-workbench-nav-status {
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: var(--workbench-sidebar);
+  color: var(--text-secondary);
+  font-size: 10px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .result-workbench-shell[data-parser='netlog'] .result-workbench-nav-group nav button { transition: none; }
+}
+
 .result-workbench-main {
   min-width: 0;
   padding: 16px 20px 28px;
   background-color: var(--workbench-canvas);
-  background-image:
-    linear-gradient(var(--workbench-grid) 1px, transparent 1px),
-    linear-gradient(90deg, var(--workbench-grid) 1px, transparent 1px);
-  background-size: 32px 32px;
 }
+
+.result-workbench-detail-slot { display: none; min-width: 0; }
+@media (min-width: 1152px) {
+  .result-workbench-shell.has-detail { grid-template-columns: 196px minmax(0, 1fr) 370px; }
+  .result-workbench-shell.has-detail.is-collapsed { grid-template-columns: 68px minmax(0, 1fr) 370px; }
+  .result-workbench-shell.has-detail .result-workbench-detail-slot {
+    display: block; align-self: start; position: sticky; top: var(--result-sticky-top, 112px);
+    height: calc(100vh - var(--result-sticky-top, 112px)); overflow: hidden;
+    background: var(--bg-elevated); border-left: 1px solid var(--border-color);
+  }
+}
+.diagnosis-reading-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
+.diagnosis-reading-controls input { min-height: 44px; max-width: 100%; padding: 8px 12px; color: var(--text-primary); background: var(--bg-surface); border: 1px solid var(--border-color); border-radius: 8px; }
 
 /* Evidence tables own their scroll area; chart and form containers are excluded. */
 .result-workbench-shell:is([data-parser="netlog"], [data-parser="log"]) .ant-table-wrapper {
@@ -233,7 +249,7 @@
 
 .result-workbench-toggle:focus-visible,
 .result-workbench-nav-group nav button:focus-visible {
-  outline: 2px solid var(--accent-blue);
+  outline: 2px solid var(--color-primary);
   outline-offset: -2px;
 }
 
@@ -280,36 +296,45 @@
   overflow-wrap: anywhere;
 }
 
+.result-workbench-main-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 16px;
+  min-height: 32px;
+  margin-bottom: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--workbench-border);
+}
+
 .result-workbench-breadcrumb {
   display: flex;
   align-items: center;
   gap: 7px;
-  min-height: 32px;
-  margin-bottom: 12px;
-  padding-bottom: 8px;
   color: var(--text-muted);
   font-size: 12px;
-  border-bottom: 1px solid var(--workbench-border);
 }
 
-.result-workbench-breadcrumb strong {
+.result-workbench-breadcrumb__current {
   color: var(--text-secondary);
   font-weight: 600;
 }
 
 .result-workbench-shell.is-collapsed .result-workbench-sidebar {
-  padding-inline: 8px;
+  padding-inline: 4px;
 }
 
 .result-workbench-shell.is-collapsed .result-workbench-identity {
   justify-content: center;
-  padding-inline: 6px;
+  padding-inline: 4px;
 }
 
-.result-workbench-shell.is-collapsed .result-workbench-identity__mark,
+.result-workbench-shell.is-collapsed .result-workbench-identity .file-format-icon,
 .result-workbench-shell.is-collapsed .result-workbench-identity__copy,
 .result-workbench-shell.is-collapsed .result-workbench-nav-label,
 .result-workbench-shell.is-collapsed .result-workbench-nav-text,
+.result-workbench-shell.is-collapsed .result-workbench-nav-status,
 .result-workbench-shell.is-collapsed .result-workbench-nav-count {
   display: none;
 }
@@ -327,7 +352,7 @@
   }
 
   .result-workbench-shell.is-collapsed {
-    grid-template-columns: 64px minmax(0, 1fr);
+    grid-template-columns: 68px minmax(0, 1fr);
   }
 
   .result-workbench-main {
@@ -335,13 +360,61 @@
   }
 }
 
+@media (max-width: 800px) {
+  .result-workbench-shell,
+  .result-workbench-shell.is-collapsed {
+    grid-template-columns: 68px minmax(0, 1fr);
+  }
+
+  .result-workbench-sidebar {
+    padding-inline: 4px;
+  }
+
+  .result-workbench-identity {
+    justify-content: center;
+    padding-inline: 4px;
+  }
+
+  .result-workbench-identity .file-format-icon,
+  .result-workbench-identity__copy,
+  .result-workbench-nav-label,
+  .result-workbench-nav-text,
+  .result-workbench-nav-status,
+  .result-workbench-nav-count {
+    display: none;
+  }
+
+  .result-workbench-nav-group nav button {
+    display: flex;
+    justify-content: center;
+    min-height: 44px;
+    padding: 0;
+  }
+
+  .result-workbench-main {
+    padding-inline: 8px;
+  }
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .result-workbench-shell {
-    transition: grid-template-columns 160ms ease;
+    transition: grid-template-columns var(--motion-standard) var(--ease-out);
   }
 
   .result-workbench-toggle,
   .result-workbench-nav-group nav button {
-    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+    transition: background-color var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out);
   }
 }
+
+/* Keep the close control and header visible while the evidence body scrolls. */
+.result-workbench-detail-slot .responsive-request-detail--inline {
+  position: static;
+  height: 100%;
+  max-height: none;
+  border: 0;
+  border-radius: 0;
+}
+.result-workbench-detail-slot .responsive-request-detail__header { gap: 12px; padding: 8px 12px 8px 16px; }
+.result-workbench-detail-slot .responsive-request-detail__header .ant-btn { flex: 0 0 44px; }
+.result-workbench-detail-slot .responsive-request-detail__body { flex: 1 1 auto; min-height: 0; padding: 16px; }

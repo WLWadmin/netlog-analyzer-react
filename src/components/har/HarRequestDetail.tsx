@@ -12,6 +12,7 @@ import HarTimingChart from './HarTimingChart';
 import { getHarRequestIssue, type HarRequestIssue } from '../../diagnosis/shared/harRequestIssue';
 import { buildHarRedirectLinks } from '../../diagnosis/shared/harRedirectChain';
 import { copyText } from '../../utils/copyText';
+import { downloadTextFile } from '../../utils/downloadTextFile';
 import { buildHarRequestCopyText, sanitizeHarUrl } from './buildHarRequestCopyText';
 import HarCodeViewer from './HarCodeViewer';
 import { loadHarResponseBody, type HarResponseBodySource } from './harResponseBodyGateway';
@@ -20,6 +21,9 @@ import type { HarResponseBodyPayload } from '../../workers/protocols';
 import { buildHarIssueClusters, getHarEvidenceLevelLabel, getHarRoleLabel } from '../../diagnosis/shared/harIssueClusters';
 import { buildHarClusterCopyText } from './buildHarClusterCopyText';
 import { useExportPreview } from '../shared/useExportPreview';
+import { useDiagnosisReadingOwner } from '../shared/DiagnosisReadingContext';
+import { useNavigation } from '../../contexts/NavigationContext';
+import { getFileIdentity } from '../../contexts/fileIdentity';
 import {
   buildHarRequestEvidenceConclusion,
   getHarRequestAnomalyHints,
@@ -270,6 +274,20 @@ function initialBodyPayload(entry: HarRequestEntry): HarResponseBodyPayload | nu
 }
 
 const HarRequestDetail: React.FC<HarRequestDetailProps> = ({ entry, allEntries = [entry], bodySource = EMPTY_BODY_SOURCE }) => {
+  const { revision, isCurrentRevision, isFileCurrent } = useNavigation();
+  const readingOwner = useDiagnosisReadingOwner(entry);
+  const file = getFileIdentity(readingOwner);
+  const fileLive = isFileCurrent(file);
+  const activeEntry = useRef(entry);
+  const mounted = useRef(true);
+  activeEntry.current = entry;
+  const bodyCurrent = () => mounted.current && activeEntry.current === entry
+    && isCurrentRevision(revision) && isFileCurrent(file);
+  const bodyExpired = () => message.error('响应正文所属诊断会话已失效，请从当前请求重新读取。');
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; bodyRequestVersion.current += 1; };
+  }, []);
   const [showAllInitiatorFrames, setShowAllInitiatorFrames] = useState(false);
   const [bodyPayload, setBodyPayload] = useState<HarResponseBodyPayload | null>(() => initialBodyPayload(entry));
   const [bodyLoading, setBodyLoading] = useState(false);
@@ -311,31 +329,37 @@ const HarRequestDetail: React.FC<HarRequestDetailProps> = ({ entry, allEntries =
       filename: 'har-issue-summary.txt',
       mime: 'text/plain;charset=utf-8',
       text: buildHarClusterCopyText(issueCluster),
+      formatLabel: 'TXT',
+      scopeLabel: `当前 HAR 问题组：${issueCluster.title}`,
     });
   };
   const loadBody = useMemo(() => {
     return async () => {
+      if (!bodyCurrent()) { bodyExpired(); return; }
       const requestVersion = ++bodyRequestVersion.current;
       setBodyLoading(true);
       setBodyError(null);
       try {
         const payload = await loadHarResponseBody(bodySource, entry);
-        if (bodyRequestVersion.current === requestVersion) setBodyPayload(payload);
+        if (bodyCurrent() && bodyRequestVersion.current === requestVersion) setBodyPayload(payload);
       } catch (error) {
-        if (bodyRequestVersion.current === requestVersion) {
+        if (bodyCurrent() && bodyRequestVersion.current === requestVersion) {
           setBodyError(error instanceof Error ? error.message.replace(/https?:\/\/\S+/g, '<URL>') : '响应体读取失败');
         }
       } finally {
-        if (bodyRequestVersion.current === requestVersion) setBodyLoading(false);
+        if (bodyCurrent() && bodyRequestVersion.current === requestVersion) setBodyLoading(false);
       }
     };
-  }, [bodySource, entry]);
+  // The lifetime predicates read synchronous refs, including a reset before render.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bodySource, entry, revision, file, fileLive]);
   useEffect(() => {
     let cancelled = false;
     const requestVersion = ++bodyRequestVersion.current;
-    setBodyPayload(initialBodyPayload(entry));
+    setBodyPayload(bodyCurrent() ? initialBodyPayload(entry) : null);
     setBodyError(null);
     setBodyLoading(false);
+    if (!bodyCurrent()) return;
     if (entry.responseBody) return () => { cancelled = true; };
 
     const shouldAutoLoad = entry.responseBodyDescriptor?.state === 'inline'
@@ -346,21 +370,59 @@ const HarRequestDetail: React.FC<HarRequestDetailProps> = ({ entry, allEntries =
     setBodyLoading(true);
     loadHarResponseBody(bodySource, entry)
       .then(payload => {
-        if (!cancelled && bodyRequestVersion.current === requestVersion) setBodyPayload(payload);
+        if (!cancelled && bodyCurrent() && bodyRequestVersion.current === requestVersion) setBodyPayload(payload);
       })
       .catch(error => {
-        if (!cancelled && bodyRequestVersion.current === requestVersion) {
+        if (!cancelled && bodyCurrent() && bodyRequestVersion.current === requestVersion) {
           setBodyError(error instanceof Error ? error.message.replace(/https?:\/\/\S+/g, '<URL>') : '响应体读取失败');
         }
       })
       .finally(() => {
-        if (!cancelled && bodyRequestVersion.current === requestVersion) setBodyLoading(false);
+        if (!cancelled && bodyCurrent() && bodyRequestVersion.current === requestVersion) setBodyLoading(false);
       });
     return () => { cancelled = true; };
-  }, [bodySource, entry]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bodySource, entry, revision, file, fileLive]);
   const decoded: DecodedHarBody | null = useMemo(
     () => bodyPayload?.state === 'available' ? decodeHarResponseBody(bodyPayload) : null,
     [bodyPayload]
+  );
+  const bodyActions = bodyPayload?.state === 'available' && decoded && (
+    <div className="har-response-actions">
+      {decoded.text !== undefined && <Button size="small" onClick={async () => {
+        if (!bodyCurrent()) { bodyExpired(); return; }
+        try {
+          await copyText(decoded.text ?? '');
+          if (!bodyCurrent()) return;
+          message.success('已复制完整响应正文');
+        } catch {
+          message.error('正文复制失败，请下载响应正文');
+        }
+      }}>复制响应正文</Button>}
+      {(decoded.text !== undefined || decoded.bytes) && <Button size="small" onClick={() => {
+        if (!bodyCurrent()) { bodyExpired(); return; }
+        try {
+          if (decoded.text !== undefined) {
+            downloadTextFile(`har-response-${entry.id}.txt`, decoded.text, 'text/plain;charset=utf-8');
+          } else if (decoded.bytes) {
+            const url = URL.createObjectURL(new Blob([decoded.bytes], { type: decoded.mimeType }));
+            const anchor = document.createElement('a');
+            anchor.href = url;
+            anchor.download = `har-response-${entry.id}.bin`;
+            try {
+              document.body.appendChild(anchor);
+              anchor.click();
+            } finally {
+              anchor.remove();
+              URL.revokeObjectURL(url);
+            }
+          }
+          message.success('响应正文已下载');
+        } catch {
+          message.error('正文下载失败，请重试');
+        }
+      }}>下载响应正文</Button>}
+    </div>
   );
 
   const { priorityHeaders, otherResponseHeaders } = useMemo(() => {
@@ -784,7 +846,7 @@ const HarRequestDetail: React.FC<HarRequestDetailProps> = ({ entry, allEntries =
         {sectionTitle('安全请求摘要')}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.6 }}>
-            默认摘要使用地址别名，不包含请求体、Cookie、Authorization、完整 Header 或追踪标识。
+            默认摘要移除 URL 查询与片段，不包含请求体、Cookie、Authorization 或完整 Header；保留 x-tt-logid 用于服务端关联。
           </div>
           <Button
             size="small"
@@ -806,6 +868,8 @@ const HarRequestDetail: React.FC<HarRequestDetailProps> = ({ entry, allEntries =
               filename: 'har-request-summary.txt',
               mime: 'text/plain;charset=utf-8',
               text: safeSummary,
+              formatLabel: 'TXT',
+              scopeLabel: '当前 HAR 请求：安全摘要；不含请求体、Cookie、Authorization 或完整 Header，保留 x-tt-logid',
             });
           }}>导出请求摘要</Button>
           {exportPreview}
@@ -1063,13 +1127,11 @@ const HarRequestDetail: React.FC<HarRequestDetailProps> = ({ entry, allEntries =
     </div>
   );
 
-  const hasPayload = entry.queryString.length > 0 || !!entry.postData;
-
   const items = [
     { key: 'headers', label: 'Headers', children: headersTab },
-    ...(hasPayload ? [{ key: 'payload', label: 'Payload', children: payloadTab }] : []),
-    { key: 'preview', label: 'Preview', children: previewTab },
-    { key: 'response', label: 'Response', children: responseTab },
+    { key: 'payload', label: 'Payload', children: payloadTab },
+    { key: 'preview', label: 'Preview', children: <>{bodyActions}{previewTab}</> },
+    { key: 'response', label: 'Response', children: <>{bodyActions}{responseTab}</> },
     { key: 'initiator', label: 'Initiator', children: initiatorTab },
     { key: 'timing', label: 'Timing', children: timingTab },
     { key: 'cookies', label: 'Cookies', children: cookiesTab },
@@ -1087,7 +1149,7 @@ const HarRequestDetail: React.FC<HarRequestDetailProps> = ({ entry, allEntries =
         <div>下方字段路径指向保留后的本地数据。</div>
       </div>
     ) : null}
-    <Tabs items={items} size="small" />
+    <Tabs items={items} size="small" aria-label="HAR 请求详情页签" />
   </div>;
 };
 

@@ -24,14 +24,17 @@ const LogRawContextModal: React.FC<LogRawContextModalProps> = ({
 }) => {
   const { slice, startIndex, centerIndex } = useMemo(() => {
     if (!centerEntryId) return { slice: [] as LogEntry[], startIndex: 0, centerIndex: -1 };
-    const idx = entries.findIndex(e => e.id === centerEntryId);
+    // Recorded physical lines retain input context even when the parser sorts
+    // requests by time. Never locate duplicate text using rawLine equality.
+    const ordered = [...entries].sort((a, b) => a.lineNumber && b.lineNumber ? a.lineNumber - b.lineNumber : 0);
+    const idx = ordered.findIndex(e => e.id === centerEntryId);
     if (idx < 0) return { slice: [] as LogEntry[], startIndex: 0, centerIndex: -1 };
     const start = Math.max(0, idx - contextRadius);
-    const end = Math.min(entries.length, idx + contextRadius + 1);
-    return { slice: entries.slice(start, end), startIndex: start, centerIndex: idx };
+    const end = Math.min(ordered.length, idx + contextRadius + 1);
+    return { slice: ordered.slice(start, end), startIndex: start, centerIndex: idx };
   }, [entries, centerEntryId, contextRadius]);
 
-  const center = centerIndex >= 0 ? entries[centerIndex] : null;
+  const center = slice.find(entry => entry.id === centerEntryId) ?? null;
 
   return (
     <Modal
@@ -46,6 +49,7 @@ const LogRawContextModal: React.FC<LogRawContextModalProps> = ({
           <FileTextOutlined />
           原始日志上下文
           {center && <Tag style={{ margin: 0, fontFamily: 'var(--font-mono)' }}>{center.id}</Tag>}
+          {center?.lineNumber && <span>第 {center.lineNumber} 行</span>}
         </span>
       }
       width={980}
@@ -57,7 +61,7 @@ const LogRawContextModal: React.FC<LogRawContextModalProps> = ({
             <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
               {center.timestamp} · {center.method} {center.url}
               <span style={{ margin: '0 6px' }}>·</span>
-              上下文范围：±{contextRadius} 行（共 {slice.length} 行）
+              已识别记录上下文：±{contextRadius} 条（共 {slice.length} 条）；未识别行见解析覆盖说明
             </div>
             <Button
               size="small"
@@ -77,7 +81,7 @@ const LogRawContextModal: React.FC<LogRawContextModalProps> = ({
               overflow: 'auto',
               padding: 12,
               border: '1px solid var(--border-color)',
-              borderRadius: 10,
+              borderRadius: 8,
               background: 'var(--bg-surface)',
               fontSize: 12,
               lineHeight: 1.6,
@@ -92,6 +96,8 @@ const LogRawContextModal: React.FC<LogRawContextModalProps> = ({
               return (
                 <div
                   key={e.id}
+                  data-log-context-line={e.lineNumber}
+                  data-current={isCenter}
                   style={{
                     padding: '2px 6px',
                     borderRadius: 6,
@@ -99,7 +105,7 @@ const LogRawContextModal: React.FC<LogRawContextModalProps> = ({
                     border: isCenter ? '1px solid rgba(59, 130, 246, 0.25)' : '1px solid transparent',
                   }}
                 >
-                  <span style={{ color: 'var(--text-muted)', marginRight: 8 }}>{String(absoluteIndex).padStart(6, ' ')}</span>
+                  <span style={{ color: 'var(--text-muted)', marginRight: 8 }}>{e.lineNumber ?? e.id}</span>
                   <HighlightedText text={e.rawLine} keyword={keyword} />
                 </div>
               );

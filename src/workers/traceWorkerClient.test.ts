@@ -3,6 +3,7 @@ import type { TraceWorkerResponse } from './traceWorkerProtocols';
 import type { TraceAnalysisResult } from '../diagnosis/trace';
 import {
   cancelActiveTraceWorkerTask,
+  cancelTraceWorkerIntake,
   replaceActiveTraceWorkerTask,
 } from './traceWorkerRegistry';
 import { ReadableStream as NodeReadableStream } from 'stream/web';
@@ -295,7 +296,7 @@ describe('traceWorkerClient', () => {
     await expect(task.done).resolves.toBeUndefined();
   });
 
-  it('fails closed and terminates the session when a source operation times out', async () => {
+  it('revokes only the dispatched source when it times out and waits for real settlement', async () => {
     jest.useFakeTimers();
     const worker = new FakeWorker();
     const task = createTraceWorkerTask(
@@ -356,10 +357,16 @@ describe('traceWorkerClient', () => {
     const sourceEnvelope = worker.postMessage.mock.calls.at(-1)?.[0];
     jest.advanceTimersByTime(10);
 
-    await expect(sourcePromise).rejects.toThrow('会话已关闭');
-    expect(outcome.workbench.getSnapshot().status).toBe('failed');
-    expect(worker.terminate).toHaveBeenCalledTimes(1);
-    expect([...worker.listeners.values()].every(listeners => listeners.size === 0)).toBe(true);
+    await expect(sourcePromise).rejects.toThrow('原会话仍可使用');
+    expect(outcome.workbench.getSnapshot().status).toBe('ready');
+    expect(worker.terminate).not.toHaveBeenCalled();
+    const operation = {
+      requestId: sourceEnvelope.request.requestId, sourceToken: sourceEnvelope.request.sourceToken,
+      sessionId: 'session-1', sessionRevision: 1,
+    };
+    expect(worker.postMessage).toHaveBeenLastCalledWith({
+      type: 'cancel-workbench-source', taskId: currentTaskId, operation,
+    });
 
     worker.emit('message', messageEvent({
       type: 'workbench-response',
@@ -378,7 +385,11 @@ describe('traceWorkerClient', () => {
       },
     }));
     expect(outcome.workbench.getSnapshot().sources).toBeUndefined();
-    await expect(task.done).resolves.toBeUndefined();
+    expect(outcome.workbench.getSnapshot().session?.sessionRevision).toBe(1);
+    worker.emit('message', messageEvent({ type: 'workbench-source-settled', taskId: currentTaskId, operation }));
+    task.cancel();
+    jest.advanceTimersByTime(50);
+    await task.done;
     jest.useRealTimers();
   });
 
@@ -499,6 +510,28 @@ describe('traceWorkerClient', () => {
 
     expect(first.cancel).toHaveBeenCalledTimes(1);
     expect(second.cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('isolates owners and ignores cancellation and settlement of an obsolete intake', async () => {
+    let finishFirst: () => void = () => undefined;
+    const first = { promise: new Promise<never>(() => undefined), cancel: jest.fn(),
+      done: new Promise<void>(resolve => { finishFirst = resolve; }) };
+    const replacement = { promise: new Promise<never>(() => undefined), cancel: jest.fn() };
+    const other = { promise: new Promise<never>(() => undefined), cancel: jest.fn() };
+    replaceActiveTraceWorkerTask(first, 'first-file', 'intake-1');
+    replaceActiveTraceWorkerTask(other, 'other-file', 'intake-2');
+    replaceActiveTraceWorkerTask(replacement, 'first-file', 'intake-3');
+    expect(first.cancel).toHaveBeenCalledTimes(1);
+    finishFirst();
+    await Promise.resolve();
+    cancelTraceWorkerIntake('intake-1');
+    expect(replacement.cancel).not.toHaveBeenCalled();
+    expect(other.cancel).not.toHaveBeenCalled();
+    cancelTraceWorkerIntake('intake-3');
+    expect(replacement.cancel).toHaveBeenCalledTimes(1);
+    expect(other.cancel).not.toHaveBeenCalled();
+    cancelActiveTraceWorkerTask('other-file');
+    expect(other.cancel).toHaveBeenCalledTimes(1);
   });
 
   it('maps Worker creation failure to TRACE_WORKER_FAILED', async () => {

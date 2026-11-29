@@ -1253,7 +1253,13 @@ export function parseHar(
 
   return {
     entries,
-    qualityReport: quality.finish(),
+    qualityReport: quality.finish('records', {
+      originalRecords: { state: 'exact', value: rawEntries.length },
+      reliableRecords: entries.length,
+      quarantinedRecords: 0,
+      excludedRecords: { state: 'exact', value: 0 },
+      scanComplete: true,
+    }),
     totalRequests: entries.length,
     failedCount,
     slowCount,

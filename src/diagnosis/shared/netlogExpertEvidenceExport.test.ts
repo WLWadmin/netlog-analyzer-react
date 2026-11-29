@@ -54,17 +54,34 @@ function baseResult(overrides: Partial<AnalysisResult> = {}): AnalysisResult {
 }
 
 describe('buildNetlogExpertEvidencePackage', () => {
+  it('exports evidence rows beyond the UI page and former ten-row cap with their original IDs', () => {
+    const report = buildNetlogExpertEvidencePackage({
+      result: baseResult(), datasetReady: true,
+      dnsState: {
+        configServers: [], hostResolverCache: [], taskResults: [], dohCandidates: [],
+        ipv6ReachabilityChecks: [], evidenceGaps: [],
+        dnsErrors: Array.from({ length: 11 }, (_, index) => ({
+          host: `dns-${index}.example.test`, eventId: 240 + index, sourceId: 150 + index, error: -105,
+        })),
+      },
+    });
+    expect(report).toContain('| 250 | 160 | dns-10.example.test | - | -105 |');
+    expect(report.match(/dns-\d+\.example\.test/g)).toHaveLength(11);
+  });
   it('does not export a measured zero duration for an empty timeline', () => {
     const report = buildNetlogExpertEvidencePackage({
       result: baseResult(), datasetReady: true,
       timelineState: {
-        timeRange: { start: 0, end: 0, duration: 0 }, bucketSizeMs: 1000,
+        timeCoverage: { timedEventCount: 0, untimedEventCount: 1 },
+        timeRange: { start: 0, end: 0, duration: 0, available: false }, bucketSizeMs: 1000,
         buckets: [], topEventTypes: [], topSourceTypes: [], sourceActivity: [],
         notableEvents: [], evidenceGaps: [],
       },
     });
     expect(report).toContain('| 持续时间(ms) | 无可用数据 |');
     expect(report).toContain('| 时间范围 | 无可用数据 |');
+    expect(report).toContain('| Bucket 大小(ms) | 无可用数据 |');
+    expect(report).toContain('| 缺失时间事件 | 1 |');
   });
   it('masks sensitive URL values in request evidence', () => {
     const report = buildNetlogExpertEvidencePackage({

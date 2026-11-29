@@ -1,6 +1,7 @@
-import { useState, useMemo, useEffect, useRef } from 'react';
-import { Table, Input, Tag, Badge, Spin, Button, Tooltip, Select } from 'antd';
-import type { ColumnsType, ColumnType } from 'antd/es/table';
+import { useState, useMemo, useEffect, useLayoutEffect, useRef, useContext, useId } from 'react';
+import { createPortal } from 'react-dom';
+import { Alert, Table, Input, Tag, Badge, Spin, Button, Tooltip, Select } from 'antd';
+import type { ColumnsType, ColumnType, TableRef } from 'antd/es/table';
 import { SearchOutlined, CloseOutlined } from '@ant-design/icons';
 import {
   HarRequestEntry,
@@ -21,6 +22,8 @@ import CopyText from './CopyText';
 import HarWaterfallCell from './HarWaterfallCell';
 import { sanitizeHarUrl } from './buildHarRequestCopyText';
 import { useNavigation } from '../../contexts/NavigationContext';
+import { useFileViewState, useFileViewPosition } from '../../contexts/useFileViewState';
+import { getFileIdentity, sameFileIdentity } from '../../contexts/fileIdentity';
 import { getHarRequestIssue, type HarRequestIssue } from '../../diagnosis/shared/harRequestIssue';
 import { compareHarRequestDurations } from '../../diagnosis/shared/harTimingCompleteness';
 import {
@@ -42,6 +45,8 @@ import ResizableHarHeaderCell from './ResizableHarHeaderCell';
 import { fitHarColumnWidths } from './harColumnSizing';
 import HarTimelineOverview from './HarTimelineOverview';
 import { getHarTimingCompleteness } from '../../diagnosis/shared/harTimingCompleteness';
+import ResponsiveRequestDetail from '../shared/ResponsiveRequestDetail';
+import { WorkbenchDetailContext } from '../shared/WorkbenchDetail';
 
 const TABLE_COMPONENTS = { header: { cell: ResizableHarHeaderCell } };
 
@@ -158,28 +163,46 @@ function safeUrlPart(url: string, part: 'pathname' | 'protocol' | 'originless'):
 }
 
 const HarRequestTable: React.FC<HarRequestTableProps> = ({ result, statusFilter, onStatusFilterChange, categoryFilter, onCategoryFilterChange, bodySource }) => {
-  const [keyword, setKeyword] = useState('');
-  const [blockedInput, setBlockedInput] = useState('');
-  const [blockedDomains, setBlockedDomains] = useState<string[]>([]);
-  const [innerStatus, setInnerStatus] = useState<StatusFilter>('all');
-  const [innerCategory, setInnerCategory] = useState<string>('all');
-  const [issueFilter, setIssueFilter] = useState<HarIssueFilter>('all');
-  const [methodFilter, setMethodFilter] = useState<'all' | 'GET' | 'POST' | 'OPTIONS' | 'other'>('all');
-  const [domainFilter, setDomainFilter] = useState<string>('all');
-  const [hasLogidFilter, setHasLogidFilter] = useState<'all' | 'yes' | 'no'>('all');
-  const [hasServerTimingFilter, setHasServerTimingFilter] = useState<'all' | 'yes' | 'no'>('all');
-  const [showMoreFilters, setShowMoreFilters] = useState(false);
-  const [visibleColumnKeys, setVisibleColumnKeys] = useState<HarColumnKey[]>(DEFAULT_COLUMN_KEYS);
-  const [columnWidths, setColumnWidths] = useState<Partial<Record<HarColumnKey, number>>>({});
+  const [keyword, setKeyword] = useFileViewState(result, 'har-requests', 'keyword', '');
+  const [blockedInput, setBlockedInput] = useFileViewState(result, 'har-requests', 'blockedInput', '');
+  const [blockedDomains, setBlockedDomains] = useFileViewState<string[]>(result, 'har-requests', 'blockedDomains', []);
+  const [innerStatus, setInnerStatus] = useFileViewState<StatusFilter>(result, 'har-requests', 'status', 'all');
+  const [innerCategory, setInnerCategory] = useFileViewState(result, 'har-requests', 'category', 'all');
+  const [issueFilter, setIssueFilter] = useFileViewState<HarIssueFilter>(result, 'har-requests', 'issue', 'all');
+  const [methodFilter, setMethodFilter] = useFileViewState<'all' | 'GET' | 'POST' | 'OPTIONS' | 'other'>(result, 'har-requests', 'method', 'all');
+  const [domainFilter, setDomainFilter] = useFileViewState(result, 'har-requests', 'domain', 'all');
+  const [hasLogidFilter, setHasLogidFilter] = useFileViewState<'all' | 'yes' | 'no'>(result, 'har-requests', 'logid', 'all');
+  const [hasServerTimingFilter, setHasServerTimingFilter] = useFileViewState<'all' | 'yes' | 'no'>(result, 'har-requests', 'serverTiming', 'all');
+  const [showMoreFilters, setShowMoreFilters] = useFileViewState(result, 'har-requests', 'moreFilters', false);
+  const [visibleColumnKeys, setVisibleColumnKeys] = useFileViewState<HarColumnKey[]>(result, 'har-requests', 'columns', DEFAULT_COLUMN_KEYS);
+  const [columnWidths, setColumnWidths] = useFileViewState<Partial<Record<HarColumnKey, number>>>(result, 'har-requests', 'widths', {});
   const tableContainer = useRef<HTMLDivElement>(null);
+  const tableRef = useRef<TableRef>(null);
   const [containerWidth, setContainerWidth] = useState(1440);
-  const [waterfallSort, setWaterfallSort] = useState<HarWaterfallSortKey>('start-time');
-  const [timeSelection, setTimeSelection] = useState<HarWaterfallRange | null>(null);
-  const [focusedRequestIds, setFocusedRequestIds] = useState<number[] | undefined>(undefined);
+  const [waterfallSort, setWaterfallSort] = useFileViewState<HarWaterfallSortKey>(result, 'har-requests', 'sort', 'start-time');
+  const [tableSort, setTableSort] = useFileViewState<{ key?: React.Key; order?: 'ascend' | 'descend' | null }>(result, 'har-requests', 'tableSort', {});
+  const [listMode, setListMode] = useFileViewState<'continuous' | 'paged'>(result, 'har-requests', 'listMode', 'continuous');
+  const [page, setPage] = useFileViewState(result, 'har-requests', 'page', 1);
+  const [pageSize, setPageSize] = useFileViewState(result, 'har-requests', 'pageSize', 50);
+  const [timeSelection, setTimeSelection] = useFileViewState<HarWaterfallRange | null>(result, 'har-requests', 'time', null);
+  const [focusedRequestIds, setFocusedRequestIds] = useFileViewState<number[] | undefined>(result, 'har-requests', 'focusedIds', undefined);
   const [selected, setSelected] = useState<HarRequestEntry | null>(null);
+  const [detailOpen, setDetailOpen] = useState(false);
+  const [revealRequestId, setRevealRequestId] = useState<number | null>(null);
+  const detailTriggerRef = useRef<HTMLElement | null>(null);
+  const detailSlot = useContext(WorkbenchDetailContext);
+  const detailId = useId();
+  const setDetailSlotOpen = detailSlot?.setOpen;
+  const hasRequestDetail = detailOpen && selected !== null;
+  useEffect(() => {
+    setDetailSlotOpen?.(detailId, hasRequestDetail);
+    return () => setDetailSlotOpen?.(detailId, false);
+  }, [detailId, hasRequestDetail, setDetailSlotOpen]);
+  const [navigationError, setNavigationError] = useState<number | null>(null);
   const [filtering, setFiltering] = useState(false);
   const [highlightIds, setHighlightIds] = useState<Set<number>>(new Set());
   const { intent, consumeIntent } = useNavigation();
+  useFileViewPosition(result, 'har-requests', tableContainer);
 
   const status: StatusFilter = statusFilter ?? innerStatus;
   const setStatus = (f: StatusFilter) => {
@@ -194,9 +217,22 @@ const HarRequestTable: React.FC<HarRequestTableProps> = ({ result, statusFilter,
 
   // 消费导航意图：筛选 + 高亮 + 滚动定位
   useEffect(() => {
-    if (!intent || intent.tab !== 'requests') return;
+    if (!intent || intent.tab !== 'requests' || (intent.fileType && intent.fileType !== 'har')) return;
+    if (intent.targetFile && !sameFileIdentity(intent.targetFile, getFileIdentity(result))) return;
+    if (intent.restoring) { consumeIntent(intent.id); return; }
     const filters = intent.filters;
     const highlight = intent.highlight;
+    const exactRequestId = filters?.requestId ?? (intent.scrollTo?.type === 'request'
+      && /^\d+$/.test(String(intent.scrollTo.id)) ? Number(intent.scrollTo.id) : undefined);
+    const exactEntry = exactRequestId === undefined
+      ? undefined
+      : result.entries.find(entry => entry.id === exactRequestId);
+
+    if (exactRequestId !== undefined && !exactEntry) {
+      setNavigationError(exactRequestId);
+      consumeIntent(intent.id);
+      return;
+    }
 
     // 重置筛选
     setKeyword('');
@@ -204,6 +240,8 @@ const HarRequestTable: React.FC<HarRequestTableProps> = ({ result, statusFilter,
     setBlockedInput('');
     setInnerStatus('all');
     setInnerCategory('all');
+    onStatusFilterChange?.('all');
+    onCategoryFilterChange?.('all');
     setIssueFilter('all');
     setMethodFilter('all');
     setDomainFilter('all');
@@ -211,16 +249,22 @@ const HarRequestTable: React.FC<HarRequestTableProps> = ({ result, statusFilter,
     setHasServerTimingFilter('all');
     setFocusedRequestIds(undefined);
     setSelected(null);
+    setDetailOpen(false);
+    setRevealRequestId(null);
+    detailTriggerRef.current = null;
+    setNavigationError(null);
     setHighlightIds(new Set());
     setTimeSelection(null);
+    setPage(1);
 
     // 应用筛选
     if (filters?.keyword) setKeyword(filters.keyword);
-    if (filters?.requestId) {
-      const entry = result.entries.find(e => e.id === filters.requestId);
-      if (entry) {
-        setFocusedRequestIds([entry.id]);
-      }
+    if (exactEntry) {
+      setFocusedRequestIds([exactEntry.id]);
+      setSelected(exactEntry);
+      setDetailOpen(true);
+      setRevealRequestId(exactEntry.id);
+      detailTriggerRef.current = tableContainer.current;
     }
     if (filters?.requestIds?.length) {
       setFocusedRequestIds(filters.requestIds);
@@ -236,10 +280,16 @@ const HarRequestTable: React.FC<HarRequestTableProps> = ({ result, statusFilter,
       setFocusedRequestIds(highlight.requestIds);
     }
 
-    consumeIntent();
-  }, [intent, consumeIntent, result.entries, onStatusFilterChange]);
+    consumeIntent(intent.id);
+  }, [intent, consumeIntent, result, onStatusFilterChange, onCategoryFilterChange, setKeyword, setBlockedDomains, setBlockedInput, setInnerStatus, setInnerCategory, setIssueFilter, setMethodFilter, setDomainFilter, setHasLogidFilter, setHasServerTimingFilter, setFocusedRequestIds, setTimeSelection, setPage]);
 
-  useEffect(() => { setTimeSelection(null); }, [result.entries]);
+  useLayoutEffect(() => {
+    setSelected(null);
+    setDetailOpen(false);
+    setRevealRequestId(null);
+    detailTriggerRef.current = null;
+    setNavigationError(null);
+  }, [result]);
 
   // 筛选条件变化时短暂显示 loading，避免用户觉得卡顿
   useEffect(() => {
@@ -272,7 +322,7 @@ const HarRequestTable: React.FC<HarRequestTableProps> = ({ result, statusFilter,
     () => sortHarWaterfallEntries(filtered, waterfallSort),
     [filtered, waterfallSort],
   );
-  const useVirtualScroll = sortedFiltered.length > 500;
+  const useVirtualScroll = listMode === 'continuous' && sortedFiltered.length > 500;
 
   useEffect(() => {
     const element = tableContainer.current;
@@ -622,7 +672,11 @@ const HarRequestTable: React.FC<HarRequestTableProps> = ({ result, statusFilter,
       flexible: !hasManualWidths && (key === 'name' || key === 'domain'),
     };
   });
-  const fittedWidths = fitHarColumnWidths(sizes, containerWidth);
+  // Viewing a request must not refit columns as the inspector consumes space.
+  // Saved widths remain readable through the table's own horizontal scrollbar.
+  const fittedWidths = hasManualWidths
+    ? sizes.map(size => Math.max(size.minimum, size.preferred))
+    : fitHarColumnWidths(sizes, containerWidth);
   const visibleColumns = selectedColumns.map((column, index) => {
     const key = column.key as HarColumnKey;
     const label = typeof column.title === 'string' ? column.title : key;
@@ -657,6 +711,42 @@ const HarRequestTable: React.FC<HarRequestTableProps> = ({ result, statusFilter,
     };
   });
   const visibleTableWidth = fittedWidths.reduce((sum, width) => sum + width, 0);
+  const openRequestDetail = (record: HarRequestEntry, trigger: HTMLElement) => {
+    if (!hasManualWidths) {
+      const widths: Partial<Record<HarColumnKey, number>> = {};
+      sizes.forEach((size, index) => { widths[size.key] = fittedWidths[index]; });
+      setColumnWidths(widths);
+    }
+    detailTriggerRef.current = trigger;
+    setSelected(record);
+    setDetailOpen(true);
+  };
+  // Keyboard traversal must follow the actual column order, including page boundaries.
+  const activeSorter = visibleColumns.find(column => column.key === tableSort.key)?.sorter;
+  const compareRows = typeof activeSorter === 'function' ? activeSorter
+    : typeof activeSorter === 'object' ? activeSorter.compare : undefined;
+  const keyboardEntries = compareRows && tableSort.order
+    ? [...sortedFiltered].sort((a, b) => compareRows(a, b, tableSort.order || undefined) * (tableSort.order === 'descend' ? -1 : 1))
+    : sortedFiltered;
+  const currentPageEntries = listMode === 'paged' ? keyboardEntries.slice((page - 1) * pageSize, page * pageSize) : keyboardEntries;
+  const visibleSelectedId = selected && currentPageEntries.some(record => record.id === selected.id)
+    ? selected.id
+    : null;
+
+  useEffect(() => {
+    if (revealRequestId === null) return;
+    // Wait for the navigation filters to commit before locating the original
+    // row in the actual column order. A group can span several pages.
+    const index = keyboardEntries.findIndex(entry => entry.id === revealRequestId);
+    if (index < 0) return;
+    const targetPage = Math.floor(index / pageSize) + 1;
+    if (listMode === 'paged' && page !== targetPage) {
+      setPage(targetPage);
+      return;
+    }
+    setRevealRequestId(null);
+    tableRef.current?.scrollTo({ key: revealRequestId });
+  }, [revealRequestId, keyboardEntries, listMode, page, pageSize, setPage]);
 
   const rowClassName = (record: HarRequestEntry) => {
     const classes: string[] = [];
@@ -717,12 +807,52 @@ const HarRequestTable: React.FC<HarRequestTableProps> = ({ result, statusFilter,
     setBlockedDomains([]);
     setFocusedRequestIds(undefined);
     setSelected(null);
+    setDetailOpen(false);
+    detailTriggerRef.current = null;
     setHighlightIds(new Set());
     setTimeSelection(null);
   };
 
+  const requestDetail = (
+    <ResponsiveRequestDetail
+      open={detailOpen && !!selected}
+      title={selected ? (
+        <div className="har-request-detail-heading">
+          <Badge color={recordedStatusColor(selected)} />
+          <span title={sanitizeHarUrl(selected.url)}>{selected.name}<small>{selected.domain}</small></span>
+        </div>
+      ) : 'HAR 请求详情'}
+      ariaLabel="HAR 请求详情"
+      triggerRef={detailTriggerRef}
+      fallbackFocusRef={tableContainer}
+      onClose={() => setDetailOpen(false)}
+    >
+      {selected ? (
+        // A new request owns fresh body/read/copy state, including pending manual reads.
+        <HarRequestDetail key={selected.id} entry={selected} allEntries={result.entries} bodySource={bodySource} />
+      ) : null}
+    </ResponsiveRequestDetail>
+  );
+
   return (
-    <div ref={tableContainer} style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0, maxWidth: '100%', overflow: 'hidden' }}>
+    <div className={`request-detail-layout har-network-workbench ${!detailSlot && detailOpen && selected ? 'request-detail-layout--open' : ''}`}>
+      <div
+        ref={tableContainer}
+        className="request-detail-layout__master"
+        tabIndex={-1}
+        aria-label="HAR 请求列表"
+        style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0, maxWidth: '100%', overflow: 'hidden' }}
+      >
+      {navigationError !== null ? (
+        <Alert
+          type="warning"
+          showIcon
+          closable
+          message={`无法定位 HAR 请求 #${navigationError}`}
+          description="该请求不属于当前分析结果或已随文件切换失效；当前筛选和选择未被改动。"
+          onClose={() => setNavigationError(null)}
+        />
+      ) : null}
       {visibleTableWidth > containerWidth && (
         <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
           当前列的最小宽度超过可用空间；请在表格内横向滚动，或减少扩展列。
@@ -826,6 +956,17 @@ const HarRequestTable: React.FC<HarRequestTableProps> = ({ result, statusFilter,
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
           <Select
+            aria-label="HAR 列表浏览方式"
+            size="small"
+            value={listMode}
+            onChange={setListMode}
+            style={{ width: 130 }}
+            options={[
+              { value: 'continuous', label: '连续滚动' },
+              { value: 'paged', label: '分页浏览' },
+            ]}
+          />
+          <Select
             aria-label="Waterfall 排序"
             size="small"
             value={waterfallSort}
@@ -850,6 +991,7 @@ const HarRequestTable: React.FC<HarRequestTableProps> = ({ result, statusFilter,
       <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
         <Input
           allowClear
+          aria-label="按 URL 关键词过滤 HAR 请求"
           placeholder="按 URL 关键词过滤"
           prefix={<SearchOutlined style={{ color: 'var(--text-muted)' }} />}
           value={keyword}
@@ -858,6 +1000,7 @@ const HarRequestTable: React.FC<HarRequestTableProps> = ({ result, statusFilter,
         />
         <Input
           allowClear
+          aria-label="设置 HAR 屏蔽域名"
           placeholder="屏蔽域名（逗号分隔）"
           value={blockedInput}
           onChange={e => {
@@ -1057,105 +1200,74 @@ const HarRequestTable: React.FC<HarRequestTableProps> = ({ result, statusFilter,
         </div>
       )}
       <Spin spinning={filtering} size="small">
-        {/* HAR 请求列表对标浏览器 Network：关闭分页，使用连续滚动；
-            大 HAR 使用虚拟滚动，避免一次性渲染全部 DOM 行。 */}
+        {/* Continuous Network browsing remains the default; pagination shares
+            the same complete data, filters and ordering instead of a preview. */}
         <Table<HarRequestEntry>
+          ref={tableRef}
           className="har-request-table"
           components={TABLE_COMPONENTS}
-          columns={visibleColumns}
+          columns={visibleColumns.map(column => ({ ...column, sortOrder: column.key === tableSort.key ? tableSort.order : null }))}
           dataSource={sortedFiltered}
           rowKey="id"
           size="small"
           tableLayout="fixed"
           scroll={{ x: visibleTableWidth, y: useVirtualScroll ? 560 : 'calc(100vh - 320px)' }}
           virtual={useVirtualScroll}
-          pagination={false}
-          onRow={record => ({
-            onClick: () => setSelected(record),
+          onChange={(pagination, __, sorter) => {
+            setTableSort(Array.isArray(sorter) ? {} : { key: sorter.columnKey, order: sorter.order });
+            if (listMode === 'paged') {
+              setPage(pagination.current ?? 1);
+              setPageSize(pagination.pageSize ?? 50);
+            }
+          }}
+          pagination={listMode === 'paged' ? {
+            current: page, pageSize, showSizeChanger: true, pageSizeOptions: [50, 100, 200],
+            showTotal: total => `共 ${total} 条请求`,
+          } : false}
+          onRow={(record, index) => ({
+            tabIndex: visibleSelectedId === record.id || (visibleSelectedId === null && index === 0) ? 0 : -1,
+            'aria-label': `打开请求 ${record.name} 详情`,
+            onClick: event => {
+              openRequestDetail(record, event.currentTarget);
+            },
+            onKeyDown: event => {
+              if (event.target !== event.currentTarget) return;
+              if (['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) {
+                const currentIndex = keyboardEntries.findIndex(item => item.id === record.id);
+                if (currentIndex < 0 || keyboardEntries.length === 0) return;
+                let targetIndex = currentIndex;
+                if (event.key === 'Home') targetIndex = 0;
+                else if (event.key === 'End') targetIndex = keyboardEntries.length - 1;
+                else targetIndex = Math.max(0, Math.min(keyboardEntries.length - 1, currentIndex + (event.key === 'ArrowDown' ? 1 : -1)));
+                const targetRecord = keyboardEntries[targetIndex];
+                event.preventDefault();
+                setSelected(targetRecord);
+                const targetRow = tableContainer.current
+                  ?.querySelector<HTMLElement>(`.ant-table-row[data-row-key="${targetRecord.id}"]`);
+                if (targetRow) detailTriggerRef.current = targetRow;
+                if (listMode === 'paged') setPage(Math.floor(targetIndex / pageSize) + 1);
+                else tableRef.current?.scrollTo({ key: targetRecord.id });
+                const focusTarget = () => {
+                  const targetRow = tableContainer.current
+                    ?.querySelector<HTMLElement>(`.ant-table-row[data-row-key="${targetRecord.id}"]`);
+                  targetRow?.focus({ preventScroll: true });
+                  return Boolean(targetRow);
+                };
+                if (!focusTarget()) requestAnimationFrame(() => { focusTarget(); });
+                return;
+              }
+              if (event.key !== 'Enter' && event.key !== ' ') return;
+              event.preventDefault();
+              openRequestDetail(record, event.currentTarget);
+            },
             style: { cursor: 'pointer' },
           })}
           rowClassName={rowClassName}
         />
       </Spin>
+      </div>
 
-      {/* 详情面板：右侧抽屉，左侧留 1/3 空白可点击关闭 */}
-      {selected && (
-        <div
-          style={{
-            position: 'fixed',
-            top: 60,
-            left: 0,
-            width: '100vw',
-            height: 'calc(100vh - 60px)',
-            zIndex: 101,
-            display: 'flex',
-          }}
-        >
-          {/* 左侧空白区域：点击关闭 */}
-          <div
-            style={{
-              flex: '1 1 33%',
-              background: 'rgba(0, 0, 0, 0.35)',
-              cursor: 'pointer',
-            }}
-            onClick={() => setSelected(null)}
-          />
-          {/* 右侧详情面板 */}
-          <div
-            style={{
-              flex: '1 1 67%',
-              minWidth: 0,
-              background: 'var(--bg-elevated)',
-              display: 'flex',
-              flexDirection: 'column',
-              boxShadow: '-4px 0 24px rgba(0, 0, 0, 0.2)',
-              animation: 'harDetailSlideIn 0.2s ease',
-              overflow: 'hidden',
-            }}
-          >
-            {/* 详情面板 Header */}
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                padding: '12px 24px',
-                borderBottom: '1px solid var(--border-color)',
-                background: 'var(--bg-elevated)',
-                flexShrink: 0,
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                <Badge color={recordedStatusColor(selected)} />
-                <span
-                  style={{
-                    fontFamily: 'var(--font-mono)',
-                    fontSize: 14,
-                    color: 'var(--text-primary)',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                  }}
-                  title={selected.url}
-                >
-                  {selected.name}
-                </span>
-              </div>
-              <Button
-                type="text"
-                icon={<CloseOutlined />}
-                onClick={() => setSelected(null)}
-                style={{ color: 'var(--text-muted)', flexShrink: 0 }}
-              />
-            </div>
-
-            {/* 详情面板内容 */}
-            <div style={{ flex: 1, overflow: 'auto', padding: '0 24px 24px' }}>
-              <HarRequestDetail entry={selected} allEntries={result.entries} bodySource={bodySource} />
-            </div>
-          </div>
-        </div>
-      )}
+      {detailSlot?.host ? createPortal(requestDetail, detailSlot.host) : requestDetail}
     </div>
   );
 };

@@ -8,6 +8,7 @@ import {
   ExclamationCircleOutlined,
 } from '@ant-design/icons';
 import type { CollectionQuality } from '../../diagnosis/shared/types';
+import { describeQualityCoverage, hasFullQualityCoverage } from '../../parsers/shared/qualityCoverage';
 
 interface CollectionQualityAlertProps {
   quality: CollectionQuality;
@@ -16,12 +17,18 @@ interface CollectionQualityAlertProps {
 const CollectionQualityAlert: React.FC<CollectionQualityAlertProps> = ({ quality }) => {
   const hasWarnings = quality.issues.some(i => i.severity === 'warning');
   const hasInfo = quality.issues.some(i => i.severity === 'info');
+  const completeCoverage = !quality.dataIncomplete && (quality.sourceCoverage
+    ? hasFullQualityCoverage(quality.sourceCoverage.har) && hasFullQualityCoverage(quality.sourceCoverage.netlog)
+    : hasFullQualityCoverage(quality.coverage));
+  const coverageDescription = quality.sourceCoverage ? (['har', 'netlog'] as const).map(source => (
+    <div key={source}>{source.toUpperCase()}：{quality.sourceCoverage?.[source] ? describeQualityCoverage(quality.sourceCoverage[source]!) : '原始记录分母未知；覆盖范围无法确认。'}</div>
+  )) : <div>{quality.coverage ? describeQualityCoverage(quality.coverage) : '原始记录分母未知；覆盖范围无法确认。'}</div>;
 
-  if (!hasWarnings && !hasInfo) {
+  if (!hasWarnings && !hasInfo && completeCoverage) {
     return (
       <Alert
         message="采集质量良好"
-        description="当前文件数据完整，诊断结果可信度高。"
+        description={coverageDescription}
         type="success"
         showIcon
         icon={<CheckCircleOutlined />}
@@ -40,7 +47,7 @@ const CollectionQualityAlert: React.FC<CollectionQualityAlertProps> = ({ quality
           <span>
             {hasWarnings
               ? '采集质量存在警告，诊断结果可能不完整'
-              : '采集质量提示，部分诊断可能受限'}
+              : '采集覆盖有限，诊断结果需结合已确认范围'}
           </span>
           {warningCount > 0 && (
             <Tag color="warning" style={{ fontSize: 11 }}>
@@ -56,6 +63,7 @@ const CollectionQualityAlert: React.FC<CollectionQualityAlertProps> = ({ quality
       }
       description={
         <div style={{ marginTop: 8 }}>
+          {coverageDescription}
           {quality.issues.map((issue, i) => (
             <div
               key={i}

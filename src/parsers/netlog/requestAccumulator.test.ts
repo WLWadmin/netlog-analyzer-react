@@ -80,9 +80,320 @@ describe('createRequestAccumulator', () => {
     expect(request.relatedSourceTypeNames).toEqual(['URL_REQUEST']);
     expect(request.timeline.dns?.duration).toBe(40);
     expect(request.protocol).toBe('HTTP/2');
-    expect(request.lifecycleStageDurations).toMatchObject({ request: 100 });
+    expect(request.lifecycleStageDurations).toMatchObject({ dns: 40 });
+    expect(request.lifecycleStageDurations).not.toHaveProperty('request');
     expect(fullRequestEvents).toEqual(events);
     expect(request.events).toEqual([]);
+  });
+
+  it('只按相同 source 和事件类型配对内部操作，且只用 REQUEST_ALIVE 结束总生命周期', () => {
+    const events = [
+      event({
+        time: 10,
+        type: 1,
+        typeName: 'URL_REQUEST_START_JOB',
+        source: { id: 1, type: 1, typeName: 'URL_REQUEST' },
+        params: { url: 'https://example.invalid/resource' },
+      }),
+      event({
+        time: 20,
+        type: 2,
+        typeName: 'HOST_RESOLVER_IMPL_JOB',
+        source: { id: 2, type: 2, typeName: 'HOST_RESOLVER_IMPL_JOB' },
+        phase: 1,
+        phaseName: 'BEGIN',
+        params: { source_dependency: { id: 1 } },
+      }),
+      event({
+        time: 40,
+        type: 3,
+        typeName: 'HOST_RESOLVER_DNS_TASK',
+        source: { id: 2, type: 2, typeName: 'HOST_RESOLVER_IMPL_JOB' },
+        phase: 2,
+        phaseName: 'END',
+        params: {},
+      }),
+      event({
+        time: 60,
+        type: 2,
+        typeName: 'HOST_RESOLVER_IMPL_JOB',
+        source: { id: 3, type: 2, typeName: 'HOST_RESOLVER_IMPL_JOB' },
+        phase: 2,
+        phaseName: 'END',
+        params: { source_dependency: { id: 1 } },
+      }),
+      event({
+        time: 80,
+        type: 4,
+        typeName: 'HTTP_TRANSACTION_READ_RESPONSE_HEADERS',
+        source: { id: 1, type: 1, typeName: 'URL_REQUEST' },
+        phase: 2,
+        phaseName: 'END',
+        params: { status_code: 200 },
+      }),
+    ];
+    const accumulator = createRequestAccumulator();
+    events.forEach(item => accumulator.accept(item));
+
+    const request = accumulator.finish().requests[0];
+
+    expect(request.timeline.dns).toBeUndefined();
+    expect(request.lifecycleStageDurations).not.toHaveProperty('dns');
+    expect(request.endTime).toBeUndefined();
+    expect(request.duration).toBeUndefined();
+    expect(request.outcome?.state).toBe('incomplete');
+  });
+
+  it('多次同类操作保留最长的严格配对窗口，不把间隔计入 dt', () => {
+    const events = [
+      event({
+        time: 0,
+        type: 1,
+        typeName: 'URL_REQUEST_START_JOB',
+        source: { id: 1, type: 1, typeName: 'URL_REQUEST' },
+        params: { url: 'https://example.invalid/resource' },
+      }),
+      event({
+        time: 10,
+        type: 2,
+        typeName: 'SOCKET_CONNECT',
+        source: { id: 2, type: 2, typeName: 'SOCKET' },
+        phase: 1,
+        phaseName: 'BEGIN',
+        params: { source_dependency: { id: 1 } },
+      }),
+      event({
+        time: 20,
+        type: 2,
+        typeName: 'SOCKET_CONNECT',
+        source: { id: 2, type: 2, typeName: 'SOCKET' },
+        phase: 2,
+        phaseName: 'END',
+        params: {},
+      }),
+      event({
+        time: 100,
+        type: 2,
+        typeName: 'SOCKET_CONNECT',
+        source: { id: 2, type: 2, typeName: 'SOCKET' },
+        phase: 1,
+        phaseName: 'BEGIN',
+        params: {},
+      }),
+      event({
+        time: 130,
+        type: 2,
+        typeName: 'SOCKET_CONNECT',
+        source: { id: 2, type: 2, typeName: 'SOCKET' },
+        phase: 2,
+        phaseName: 'END',
+        params: {},
+      }),
+      event({
+        time: 150,
+        type: 3,
+        typeName: 'REQUEST_ALIVE',
+        source: { id: 1, type: 1, typeName: 'URL_REQUEST' },
+        phase: 2,
+        phaseName: 'END',
+        params: { net_error: 0 },
+      }),
+    ];
+    const accumulator = createRequestAccumulator();
+    events.forEach(item => accumulator.accept(item));
+
+    const request = accumulator.finish().requests[0];
+
+    expect(request.duration).toBe(150);
+    expect(request.timeline.connect).toEqual({ start: 100, end: 130, duration: 30 });
+    expect(request.lifecycleStageDurations).toMatchObject({ tcp: 30 });
+  });
+
+  it('乱序边界按事件时间稳定配对，不由输入顺序制造跨操作时长', () => {
+    const events = [
+      event({
+        time: 0,
+        type: 1,
+        typeName: 'URL_REQUEST_START_JOB',
+        source: { id: 1, type: 1, typeName: 'URL_REQUEST' },
+        params: { url: 'https://example.invalid/resource' },
+      }),
+      event({
+        time: 40,
+        type: 2,
+        typeName: 'SOCKET_CONNECT',
+        source: { id: 2, type: 2, typeName: 'SOCKET' },
+        phase: 2,
+        phaseName: 'END',
+        params: { source_dependency: { id: 1 } },
+      }),
+      event({
+        time: 10,
+        type: 2,
+        typeName: 'SOCKET_CONNECT',
+        source: { id: 2, type: 2, typeName: 'SOCKET' },
+        phase: 1,
+        phaseName: 'BEGIN',
+        params: {},
+      }),
+      event({
+        time: 20,
+        type: 2,
+        typeName: 'SOCKET_CONNECT',
+        source: { id: 2, type: 2, typeName: 'SOCKET' },
+        phase: 2,
+        phaseName: 'END',
+        params: {},
+      }),
+      event({
+        time: 30,
+        type: 2,
+        typeName: 'SOCKET_CONNECT',
+        source: { id: 2, type: 2, typeName: 'SOCKET' },
+        phase: 1,
+        phaseName: 'BEGIN',
+        params: {},
+      }),
+    ];
+    const accumulator = createRequestAccumulator();
+    events.forEach(item => accumulator.accept(item));
+
+    const request = accumulator.finish().requests[0];
+
+    expect(request.timeline.connect).toEqual({ start: 10, end: 20, duration: 10 });
+    expect(request.lifecycleStageDurations).toMatchObject({ tcp: 10 });
+  });
+
+  it('有 REQUEST_ALIVE BEGIN 时使用其边界计算总生命周期', () => {
+    const events = [
+      event({
+        time: 10,
+        type: 3,
+        typeName: 'REQUEST_ALIVE',
+        source: { id: 1, type: 1, typeName: 'URL_REQUEST' },
+        phase: 1,
+        phaseName: 'BEGIN',
+        params: {},
+      }),
+      event({
+        time: 20,
+        type: 1,
+        typeName: 'URL_REQUEST_START_JOB',
+        source: { id: 1, type: 1, typeName: 'URL_REQUEST' },
+        params: { url: 'https://example.invalid/resource' },
+      }),
+      event({
+        time: 150,
+        type: 3,
+        typeName: 'REQUEST_ALIVE',
+        source: { id: 1, type: 1, typeName: 'URL_REQUEST' },
+        phase: 2,
+        phaseName: 'END',
+        params: { net_error: 0 },
+      }),
+    ];
+    const accumulator = createRequestAccumulator();
+    events.forEach(item => accumulator.accept(item));
+
+    const request = accumulator.finish().requests[0];
+
+    expect(request.startTime).toBe(10);
+    expect(request.endTime).toBe(150);
+    expect(request.duration).toBe(140);
+  });
+
+  it('重复边界不重复累计 outcome 或改变严格配对结果', () => {
+    const begin = event({
+      time: 10,
+      type: 2,
+      typeName: 'SOCKET_CONNECT',
+      source: { id: 2, type: 2, typeName: 'SOCKET' },
+      phase: 1,
+      phaseName: 'BEGIN',
+      params: { source_dependency: { id: 1 } },
+    });
+    const events = [
+      event({
+        time: 0,
+        type: 1,
+        typeName: 'URL_REQUEST_START_JOB',
+        source: { id: 1, type: 1, typeName: 'URL_REQUEST' },
+        params: { url: 'https://example.invalid/resource' },
+      }),
+      begin,
+      begin,
+      event({
+        time: 30,
+        type: 2,
+        typeName: 'SOCKET_CONNECT',
+        source: { id: 2, type: 2, typeName: 'SOCKET' },
+        phase: 2,
+        phaseName: 'END',
+        params: {},
+      }),
+      event({
+        time: 40,
+        type: 3,
+        typeName: 'REQUEST_ALIVE',
+        source: { id: 1, type: 1, typeName: 'URL_REQUEST' },
+        phase: 2,
+        phaseName: 'END',
+        params: { net_error: -106 },
+      }),
+      event({
+        time: 40,
+        type: 3,
+        typeName: 'REQUEST_ALIVE',
+        source: { id: 1, type: 1, typeName: 'URL_REQUEST' },
+        phase: 2,
+        phaseName: 'END',
+        params: { net_error: -106 },
+      }),
+    ];
+    const accumulator = createRequestAccumulator();
+    events.forEach(item => accumulator.accept(item));
+
+    const request = accumulator.finish().requests[0];
+
+    expect(request.timeline.connect).toEqual({ start: 10, end: 30, duration: 20 });
+    expect(request.outcome?.directErrorCount).toBe(1);
+  });
+
+  it('非有限事件时间保持缺失，不回退为 0ms 边界', () => {
+    const events = [
+      event({
+        time: 10,
+        type: 1,
+        typeName: 'URL_REQUEST_START_JOB',
+        source: { id: 1, type: 1, typeName: 'URL_REQUEST' },
+        params: { url: 'https://example.invalid/resource' },
+      }),
+      event({
+        time: Number.NaN,
+        type: 2,
+        typeName: 'HOST_RESOLVER_IMPL_JOB',
+        source: { id: 2, type: 2, typeName: 'HOST_RESOLVER_IMPL_JOB' },
+        phase: 1,
+        phaseName: 'BEGIN',
+        params: { source_dependency: { id: 1 } },
+      }),
+      event({
+        time: 20,
+        type: 2,
+        typeName: 'HOST_RESOLVER_IMPL_JOB',
+        source: { id: 2, type: 2, typeName: 'HOST_RESOLVER_IMPL_JOB' },
+        phase: 2,
+        phaseName: 'END',
+        params: {},
+      }),
+    ];
+    const accumulator = createRequestAccumulator();
+    events.forEach(item => accumulator.accept(item));
+
+    const request = accumulator.finish().requests[0];
+
+    expect(request.timeline.dns).toBeUndefined();
+    expect(request.lifecycleStageDurations).not.toHaveProperty('dns');
   });
 
   it('uses nested DNS query host to disambiguate a source shared by requests', () => {

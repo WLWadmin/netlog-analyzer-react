@@ -7,10 +7,13 @@ import { MAX_TIMELINE_GROUPS, MAX_TIMELINE_EVENTS_PER_GROUP, SEARCH_DEBOUNCE_MS,
 import { copyText } from '../../utils/copyText';
 import { useNavigation } from '../../contexts/NavigationContext';
 import { formatNetlogWallTime } from '../../utils/netlogTime';
+import { useFileViewPosition, useFileViewState } from '../../contexts/useFileViewState';
+import { getFileIdentity, sameFileIdentity } from '../../contexts/fileIdentity';
 
 interface EventsTabProps {
   events: ParsedEvent[];
   timeTickOffset?: number;
+  result?: object;
 }
 
 // Extract error info from event params
@@ -45,15 +48,34 @@ const extractErrorInfo = (params: any): { hasError: boolean; errorCode?: string;
   return result;
 };
 
-const EventsTab: React.FC<EventsTabProps> = ({ events, timeTickOffset }) => {
-  const [search, setSearch] = useState('');
-  const [debouncedSearch, setDebouncedSearch] = useState('');
+const EventsTab: React.FC<EventsTabProps> = ({ events, timeTickOffset, result }) => {
+  const owner = result ?? events;
+  const containerRef = useRef<HTMLDivElement>(null);
+  useFileViewPosition(owner, 'events', containerRef);
+  const [search, setSearch] = useFileViewState(owner, 'events', 'plainSearch', '');
+  const [debouncedSearch, setDebouncedSearch] = useFileViewState(owner, 'events', 'plainDebouncedSearch', '');
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const { intent, consumeIntent } = useNavigation();
+  const [missingEventId, setMissingEventId] = useState<number>();
+  const [phaseFilter, setPhaseFilter] = useFileViewState(owner, 'events', 'plainPhase', '');
+  const [sourceFilter, setSourceFilter] = useFileViewState(owner, 'events', 'plainSource', '');
+  const [sourceIdFilter, setSourceIdFilter] = useFileViewState(owner, 'events', 'plainSourceId', '');
+  const [pagination, setPagination] = useFileViewState(owner, 'events', 'plainPagination', { current: 1, pageSize: 100 });
+  const [paramFieldFilter, setParamFieldFilter] = useFileViewState(owner, 'events', 'plainParamField', '');
+  useEffect(() => () => { if (searchTimerRef.current) clearTimeout(searchTimerRef.current); }, []);
 
   // 当导航意图指向事件列表时，自动应用搜索条件
   useEffect(() => {
-    if (!intent || !['events', 'expert'].includes(intent.tab)) return;
+    if (
+      !intent
+      || !['events', 'expert'].includes(intent.tab)
+      || (intent.fileType && intent.fileType !== 'netlog')
+    ) return;
+    if (intent.targetFile && !sameFileIdentity(intent.targetFile, getFileIdentity(owner))) return;
+    if (intent.restoring) { consumeIntent(intent.id); return; }
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    setMissingEventId(undefined);
+    setContextModalOpen(false);
     const filters = intent.filters;
 
     setSearch("");
@@ -91,13 +113,21 @@ const EventsTab: React.FC<EventsTabProps> = ({ events, timeTickOffset }) => {
     if (filters?.paramField) {
       setParamFieldFilter(filters.paramField);
     }
-    if (intent.scrollTo?.type === 'event' && typeof intent.scrollTo.id === 'number'
-      && events[intent.scrollTo.id]) {
-      setContextIndex(intent.scrollTo.id);
-      setContextModalOpen(true);
+    const scrollEventId = intent.scrollTo?.type === 'event'
+      && String(intent.scrollTo.id).match(/^\d+$/)
+      ? Number(intent.scrollTo.id)
+      : undefined;
+    if (scrollEventId !== undefined) {
+      // Summary previews and repaired files can omit records; their array
+      // positions are not the original event ordinals used by evidence links.
+      const position = events.findIndex((event, index) => (event.originalEventId ?? index) === scrollEventId);
+      if (position >= 0) {
+        setContextIndex(position);
+        setContextModalOpen(true);
+      } else setMissingEventId(scrollEventId);
     }
-    consumeIntent();
-  }, [intent, consumeIntent, events]);
+    consumeIntent(intent.id);
+  }, [intent, consumeIntent, events, owner, setSearch, setDebouncedSearch, setSourceIdFilter, setSourceFilter, setPhaseFilter, setParamFieldFilter, setPagination]);
 
   const handleSearchChange = (value: string) => {
     setSearch(value);
@@ -106,18 +136,12 @@ const EventsTab: React.FC<EventsTabProps> = ({ events, timeTickOffset }) => {
       setDebouncedSearch(value);
     }, SEARCH_DEBOUNCE_MS);
   };
-  const [phaseFilter, setPhaseFilter] = useState('');
-  const [sourceFilter, setSourceFilter] = useState('');
-  const [sourceIdFilter, setSourceIdFilter] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [modalContent, setModalContent] = useState('');
-  const [pagination, setPagination] = useState({ current: 1, pageSize: 100 });
   const [filtering, setFiltering] = useState(false);
 
   // 新增：视图模式（列表 / 时间线）
-  const [viewMode, setViewMode] = useState<'list' | 'timeline'>('list');
-  // 新增：参数字段级过滤
-  const [paramFieldFilter, setParamFieldFilter] = useState('');
+  const [viewMode, setViewMode] = useFileViewState<'list' | 'timeline'>(owner, 'events', 'plainViewMode', 'list');
   // 新增：上下文窗口
   const [contextModalOpen, setContextModalOpen] = useState(false);
   const [contextIndex, setContextIndex] = useState<number>(-1);
@@ -130,9 +154,14 @@ const EventsTab: React.FC<EventsTabProps> = ({ events, timeTickOffset }) => {
     return () => clearTimeout(timer);
   }, [debouncedSearch, phaseFilter, sourceFilter, sourceIdFilter, paramFieldFilter]);
 
+  const filterKey = JSON.stringify([debouncedSearch, phaseFilter, sourceFilter, sourceIdFilter, paramFieldFilter]);
+  const previousFilterKey = useRef(filterKey);
   useEffect(() => {
-    setPagination(prev => (prev.current === 1 ? prev : { ...prev, current: 1 }));
-  }, [debouncedSearch, phaseFilter, sourceFilter, sourceIdFilter, paramFieldFilter]);
+    if (previousFilterKey.current !== filterKey && !intent?.restoring) {
+      setPagination(prev => (prev.current === 1 ? prev : { ...prev, current: 1 }));
+    }
+    previousFilterKey.current = filterKey;
+  }, [filterKey, intent, setPagination]);
 
   // 构建事件索引（O(n)，仅在 events 变化时重建）
   const eventIndex = useMemo(
@@ -226,7 +255,7 @@ const EventsTab: React.FC<EventsTabProps> = ({ events, timeTickOffset }) => {
   }, [contextIndex, contextWindowSize, events]);
 
   const openContext = (index: number) => {
-    setContextIndex(index);
+    setContextIndex(events.findIndex((event, position) => (event.originalEventId ?? position) === index));
     setContextModalOpen(true);
   };
 
@@ -373,6 +402,9 @@ const EventsTab: React.FC<EventsTabProps> = ({ events, timeTickOffset }) => {
   }>;
 
   return (
+    <div ref={containerRef} tabIndex={-1}>
+    {missingEventId !== undefined && <Alert type="warning" style={{ marginBottom: 12 }} message={`当前可查事件中未找到 event#${missingEventId}`}
+      description="当前范围零命中，不代表原文件没有该事件。请等待 Dataset 就绪后按原 ID 复核。" />}
     <Card
       title={
         <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -752,6 +784,7 @@ const EventsTab: React.FC<EventsTabProps> = ({ events, timeTickOffset }) => {
         </Timeline>
       </Modal>
     </Card>
+    </div>
   );
 };
 

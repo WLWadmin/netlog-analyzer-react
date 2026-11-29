@@ -219,7 +219,7 @@ describe('exportReport', () => {
 
     expect(report).toContain('## IP 归属结论');
     expect(report).toContain('检测到跨境访问线索');
-    expect(report).toContain('记录 VPN / 代理开关前后的出口、目标 IP 和同一请求结果');
+    expect(report).toContain('记录复现时的 VPN / 代理状态、出口、目标 IP 和请求结果');
     expect(report).toContain('确认该地域/线路是否符合 CDN 或业务调度预期');
     expect(report).toContain('客户端出口线索与服务端目标运营商不同');
     expect(report).toContain('运营商不同只作为路径线索');
@@ -260,5 +260,6 @@ describe('exportReport', () => {
     expect(report).not.toContain('发现 1 个失败域名');
     expect(report).not.toContain('发现 1 条连接失败记录');
     expect(report).not.toContain('## 受影响域名');
+    expect(report).not.toMatch(/关闭(?:代理| VPN)|代理开关对比|直连\/代理对照/);
   });
 });

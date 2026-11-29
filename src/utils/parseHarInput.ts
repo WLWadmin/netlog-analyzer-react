@@ -1,5 +1,6 @@
 import { parseHar, type HarAnalysisResult } from '../harParser';
 import { harRepairInfo, parseHarWithRepair, type HarRepairInfo } from './harRepair';
+import { assessFileQuality } from '../parsers/shared/fileQuality';
 
 /** Shared Worker/fallback contract. rawData is the exact array parsed for IDs. */
 export function parseHarInput(
@@ -17,6 +18,23 @@ export function parseHarInput(
       result.qualityReport.status = 'issues';
       result.qualityReport.issues.push({
         code: 'recovery', severity: 'warning', count: 1, samples: [{ jsonPath: '$.log.entries' }],
+      });
+      // Recovery totals are lower bounds unless the recovery scanner explicitly
+      // proved the original count. Neither dropped=0 nor checkedRecords proves it.
+      const previousFacts = result.qualityReport.assessment?.facts;
+      const exact = info.totalEntriesExact === true && !info.unknownRanges && !info.heuristicResynchronization
+        && info.totalEntries === result.entries.length + info.droppedEntries;
+      result.qualityReport.assessment = assessFileQuality('har', {
+        originalRecords: exact ? { state: 'exact', value: info.totalEntries } : { state: 'unknown' },
+        reliableRecords: result.entries.length,
+        quarantinedRecords: 0,
+        excludedRecords: exact ? { state: 'exact', value: info.droppedEntries } : { state: 'unknown' },
+        scanComplete: exact,
+        diagnosticFieldsInvalid: previousFacts?.diagnosticFieldsInvalid ?? true,
+        repaired: true,
+        missingFieldRecords: previousFacts?.missingFieldRecords,
+        timingIncompleteRecords: previousFacts?.timingIncompleteRecords,
+        confirmedUnparsedRecords: info.droppedEntries,
       });
     }
     // Explicit projection also removes an old caller's accidental `data` field.

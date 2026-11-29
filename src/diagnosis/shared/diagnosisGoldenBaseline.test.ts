@@ -3,7 +3,9 @@ import type { HarDiagnosisResult } from '../../harDiagnosis';
 import type { AnalysisResult, ParsedEvent, URLRequest } from '../../parsers/netlog/parser';
 import { harDiagnosisToCards } from './fromHar';
 import { netlogToCards } from './fromNetlog';
-import { combinedDiagnosisToCards } from './fromCombined';
+import { netlogLifecycleToCards } from './fromNetlogLifecycle';
+import { combinedDiagnosisToCards, checkCombinedQuality } from './fromCombined';
+import { createFileQualityCollector } from '../../parsers/shared/fileQuality';
 import { generateNextStepInfo, generateSuggestions } from '../../parsers/netlog/diagnosis';
 import type { DiagnosticCard } from './types';
 
@@ -11,6 +13,24 @@ const SECRET_QUERY = 'SECRET_QUERY_VALUE';
 const SECRET_BODY = 'SECRET_BODY_VALUE';
 const SECRET_AUTH = 'SECRET_AUTH_VALUE';
 const SECRET_COOKIE = 'SECRET_COOKIE_VALUE';
+
+it('keeps partial NetLog capture limits in combined quality and every resulting card', () => {
+  const har = parseFixtureHar([{ response: { status: 500, headers: [], content: {} } }]);
+  const qualityReport = createFileQualityCollector('netlog').finish('records', {
+    originalRecords: { state: 'exact', value: 2 }, reliableRecords: 1,
+    quarantinedRecords: 1, excludedRecords: { state: 'exact', value: 0 }, scanComplete: true,
+  });
+  const netlog = netlogResult({ qualityReport, urlRequests: [urlRequest({})] });
+  expect(checkCombinedQuality(har, netlog).issues).toContainEqual(expect.objectContaining({
+    type: 'incomplete_capture', message: 'NetLog 含隔离或缺失事件',
+  }));
+  const cards = combinedDiagnosisToCards(har, netlog);
+  expect(cards.length).toBeGreaterThan(0);
+  cards.forEach(card => {
+    expect(card.confidence).toBe('low');
+    expect(card.limitations?.join(' ')).toContain('NetLog 含隔离或缺失事件');
+  });
+});
 
 it.each([false, true])('omits combined card ranges when a related HTTP 500 duration is unknown (mixed=%s)', mixed => {
   const har = parseFixtureHar([
@@ -108,6 +128,66 @@ function urlRequest(overrides: Partial<URLRequest>): URLRequest {
     ...overrides,
   };
 }
+
+it('links a failed request to the bound controller proxy decision without guessing by URL', () => {
+  const controller = { id: 20, type: 9, typeName: 'HTTP_STREAM_JOB_CONTROLLER' };
+  const bound = event({ originalEventId: 41, typeName: 'HTTP_STREAM_JOB_CONTROLLER_BOUND',
+    params: { source_dependency: { id: 20, type: 9 } } });
+  const decision = event({ originalEventId: 42, source: controller, typeName: 'HTTP_STREAM_JOB_CONTROLLER_PROXY_SERVER_RESOLVED',
+    params: { proxy_chain: '[http://user:secret@proxy.example.test:8080]' } });
+  const request = urlRequest({ url: 'https://api.example.test/path?token=secret', events: [bound],
+    outcome: { state: 'failed', directErrorCount: 1, terminalCode: -130, terminalEventId: 43 } });
+  const other = urlRequest({ id: 2, outcome: { state: 'failed', directErrorCount: 1, terminalCode: -2 } });
+  const cardsFor = (requests: URLRequest[], extra: ParsedEvent[] = [decision]) => netlogToCards(
+    netlogResult({ urlRequests: requests, proxyEvents: extra }), [], extra
+  ).filter(card => card.id.startsWith('netlog-proxy-request-'));
+  const cards = cardsFor([request, other]);
+  expect(cards).toHaveLength(1);
+  expect(cards[0]).toMatchObject({ title: '请求记录代理路径失败', relatedRequestIds: [1], relatedSourceIds: [1, 20] });
+  expect(cards[0].evidence).toEqual(expect.arrayContaining([
+    expect.objectContaining({ label: '代理选择', sourceIds: [20], eventIds: ['42'], value: '[http://proxy.example.test:8080]' }),
+    expect.objectContaining({ label: '请求终态错误', eventIds: ['43'], value: expect.stringContaining('ERR_PROXY_CONNECTION_FAILED') }),
+  ]));
+  expect(JSON.stringify(cards)).not.toContain('secret');
+  const legacy = cardsFor([request], [{ ...decision, params: { proxy_server: 'SOCKS4 user:synthetic-value@proxy.example.test:1080' } }]);
+  expect(legacy[0].evidence).toContainEqual(expect.objectContaining({ label: '代理选择', value: 'SOCKS4 proxy.example.test:1080' }));
+  expect(JSON.stringify(legacy)).not.toContain('synthetic-value');
+  expect(cards[0].actions[0]).toEqual(expect.objectContaining({ expectedResult: expect.any(String), nextIfFailed: expect.any(String) }));
+  const generic = cardsFor([{ ...request, outcome: { state: 'failed', directErrorCount: 1, terminalCode: -2 } }]);
+  expect(generic[0].conclusion).toContain('ERR_FAILED');
+  expect(generic[0].conclusion).toContain('不能证明失败由代理导致');
+  expect(cardsFor([{ ...request, outcome: { state: 'succeeded', directErrorCount: 0 } }])).toHaveLength(0);
+  expect(cardsFor([{ ...request, outcome: undefined }])).toHaveLength(0);
+  expect(cardsFor([{ ...request, events: [] }])).toHaveLength(0);
+  expect(cardsFor([request], [decision, { ...decision, originalEventId: 44, params: { proxy_chain: '[direct://]' } }])).toHaveLength(0);
+  const reverseBound = event({ source: controller, typeName: 'HTTP_STREAM_JOB_CONTROLLER_BOUND',
+    params: { source_dependency: { id: 1, type: 1 } } });
+  expect(cardsFor([{ ...request, events: [event({ typeName: 'URL_REQUEST_START_JOB' })] }], [decision, reverseBound])).toHaveLength(1);
+  expect(cardsFor([{ ...request, events: [bound, event({ typeName: 'URL_REQUEST_REDIRECTED' })] }])).toHaveLength(0);
+  expect(cardsFor([{ ...request, events: [{ ...bound, params: { source_dependency: { id: 20, type: 8 } } }] }])).toHaveLength(0);
+  const secondBound = event({ typeName: 'HTTP_STREAM_JOB_CONTROLLER_BOUND', params: { source_dependency: { id: 21, type: 9 } } });
+  const secondDecision = { ...decision, source: { ...controller, id: 21 } };
+  expect(cardsFor([{ ...request, events: [bound, secondBound] }], [decision, secondDecision])).toHaveLength(0);
+  expect(cardsFor([{ ...request, events: [bound, secondBound] }], [decision])).toHaveLength(0);
+});
+
+it('does not attribute most of a slow request to a barely observed lifecycle stage', () => {
+  const request = urlRequest({ duration: 62972, lifecycleStageDurations: { dns: 1 },
+    relatedSourceIds: [1], relatedSourceTypeNames: ['URL_REQUEST'] });
+  const card = netlogLifecycleToCards(netlogResult({ slowRequests: [request] }), [])[0];
+  expect(card).toMatchObject({ category: 'performance', title: '请求生命周期：主要耗时阶段待确认' });
+  expect(card.conclusion).not.toContain('占比偏高');
+  expect(card.evidence).toEqual(expect.arrayContaining([expect.objectContaining({ label: '已记录最长阶段', value: 'DNS（约 1ms）' })]));
+});
+
+it('keeps a measured proxy phase actionable for IT without suggesting a proxy bypass', () => {
+  const request = urlRequest({ duration: 20000, lifecycleStageDurations: { proxy: 15000 },
+    relatedSourceIds: [1], relatedSourceTypeNames: ['URL_REQUEST'] });
+  const card = netlogLifecycleToCards(netlogResult({ slowRequests: [request] }), [])[0];
+  expect(card.category).toBe('proxy');
+  expect(card.actions).toHaveLength(1);
+  expect(card.actions[0]).toMatchObject({ role: 'it' });
+});
 
 function netlogResult(overrides: Partial<AnalysisResult> = {}): AnalysisResult {
   return {

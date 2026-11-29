@@ -10,6 +10,7 @@ function buildSourceGraph(eventIndex: CompactEventIndex) {
   const edgeCount = Math.min(eventIndex.sourceDependencyFrom?.length || 0, eventIndex.sourceDependencyTo?.length || 0);
 
   for (let i = 0; i < eventIndex.count; i += 1) {
+    if (numericColumnAt(eventIndex.flags, i) === 2) continue;
     const sourceId = numericColumnAt(eventIndex.sourceId, i) || 0;
     if (!Number.isFinite(sourceId) || sourceId <= 0) continue;
     const sourceTypeId = numericColumnAt(eventIndex.sourceTypeId, i) || 0;
@@ -117,6 +118,8 @@ export function buildNetlogSourceChainView(eventIndex: CompactEventIndex): Netlo
     }
     const evidenceGaps = [
       ...(rootNode.evidenceGaps || []),
+      ...(eventIndex.qualityReport?.assessment?.availability === 'partial'
+        ? ['存在隔离事件；链路不保证完整，duration 仅表示可靠事件的已观察跨度，不能作为完整请求生命周期。'] : []),
     ];
     if (!adjacency.has(rootId)) {
       evidenceGaps.push('该 URL_REQUEST 没有 source_dependency 边；只能展示孤立 source，不能确认底层 socket/DNS/stream 链路。');
@@ -136,9 +139,11 @@ export function buildNetlogSourceChainView(eventIndex: CompactEventIndex): Netlo
   return {
     roots,
     chains,
-    evidenceGaps: roots.length === 0
-      ? ['Dataset 中没有可作为 Source Chain root 的 URL_REQUEST source。']
-      : [],
+    evidenceGaps: [
+      ...(roots.length === 0 ? ['Dataset 中没有可作为 Source Chain root 的 URL_REQUEST source。'] : []),
+      ...(eventIndex.qualityReport?.assessment?.availability === 'partial'
+        ? ['坏事件已隔离；缺少链路或零命中不能证明正常，请复核原始证据。'] : []),
+    ],
   };
 }
 

@@ -27,7 +27,7 @@
 
 .upload-entry-heading h1 {
   color: var(--text-primary);
-  font-size: 30px;
+  font-size: 24px;
   letter-spacing: 0;
   margin: 0 0 7px;
 }
@@ -40,12 +40,13 @@
 .upload-trust-state {
   align-items: center;
   display: flex;
-  gap: 6px;
-  padding: 4px 8px;
+  flex-shrink: 0;
+  gap: 8px;
+  padding: 6px 9px;
   background: var(--surface-success-soft);
-  border: 1px solid color-mix(in srgb, var(--intake-green) 36%, var(--border-color));
+  border: 1px solid color-mix(in srgb, var(--accent-green) 36%, var(--border-color));
   border-radius: var(--radius-card);
-  color: var(--intake-green);
+  color: var(--accent-green);
 }
 
 .upload-trust-state .anticon {
@@ -60,7 +61,7 @@
 }
 
 .upload-trust-state strong {
-  color: var(--intake-green);
+  color: var(--accent-green);
   font-size: 11px;
 }
 
@@ -73,9 +74,42 @@
   background: var(--bg-surface);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-panel);
-  box-shadow: 0 16px 40px rgb(0 0 0 / 10%);
-  display: block;
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(280px, 1fr);
   overflow: hidden;
+}
+
+.local-file-tasks {
+  min-width: 0;
+  padding: 18px;
+  border-left: 1px solid var(--border-color);
+}
+.local-file-tasks h2 { margin: 0; font-size: 15px; }
+.local-file-tasks p, .local-file-tasks small { color: var(--text-secondary); font-size: 12px; line-height: 1.7; }
+.local-file-tasks ul { padding: 0; list-style: none; }
+.local-file-tasks li button { width: 100%; display: flex; justify-content: space-between; gap: 12px; text-align: left; }
+.local-file-tasks button, .local-session-switcher button {
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.local-file-tasks button:disabled { cursor: default; opacity: .6; }
+.local-file-tasks button[aria-current], .local-session-switcher button[aria-current] {
+  color: var(--color-primary); border-color: var(--color-primary);
+}
+.local-file-tasks button:focus-visible, .local-session-switcher button:focus-visible {
+  outline: 2px solid var(--color-primary); outline-offset: 2px;
+}
+.local-session-switcher { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 24px; background: var(--bg-surface); }
+.local-session-switcher button { display: inline-flex; align-items: center; gap: 8px; }
+@media (max-width: 1000px) {
+  .upload-console { grid-template-columns: minmax(0, 1fr); }
+  .local-file-tasks { border-left: 0; border-top: 1px solid var(--border-color); }
 }
 
 .upload-console-main {
@@ -495,24 +529,9 @@
 }
 
 .analysis-progress-track > div {
-  background: linear-gradient(90deg, var(--intake-cyan), var(--intake-blue));
+  background: var(--color-primary);
   height: 100%;
-  overflow: hidden;
-  position: relative;
-  transition: width 500ms linear;
-}
-
-.analysis-progress-track.is-active > div::after {
-  animation: analysis-progress-flow 1.8s linear infinite;
-  background: linear-gradient(90deg, transparent, rgb(255 255 255 / 45%), transparent);
-  content: '';
-  inset: 0;
-  position: absolute;
-  transform: translateX(-100%);
-}
-
-@keyframes analysis-progress-flow {
-  to { transform: translateX(100%); }
+  transition: width var(--motion-standard) var(--ease-out);
 }
 
 .analysis-result-countdown {
@@ -635,11 +654,6 @@
   .analysis-progress-track > div {
     animation: none;
     transition: none;
-  }
-
-  .analysis-progress-track.is-active > div::after {
-    animation: none;
-    display: none;
   }
 
   .diagnostic-upload-zone .ant-upload-wrapper .ant-upload-drag {

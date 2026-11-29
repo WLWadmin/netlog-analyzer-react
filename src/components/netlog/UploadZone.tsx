@@ -87,7 +87,13 @@ const UploadZone: React.FC<UploadZoneProps> = ({
     })();
   };
 
-  const beforeUpload = (file: File) => {
+  const beforeUpload = (file: File, fileList: File[]) => {
+    if (!compact) {
+      // rc-upload calls once per file with the same batch. Register before
+      // parsing and retain invalid files as independently explainable tasks.
+      if (file === fileList[0]) void onFilesSelected?.(fileList);
+      return Upload.LIST_IGNORE;
+    }
     if (file.name.toLowerCase().endsWith('.zip')) {
       notification.error({
         title: '不支持 ZIP 压缩包',
@@ -159,7 +165,11 @@ const UploadZone: React.FC<UploadZoneProps> = ({
     e.stopPropagation();
     dragDepthRef.current = 0;
     setDragOver(false);
-  }, []);
+    if (!compact) {
+      const files = Array.from(e.dataTransfer.files);
+      if (files.length) void onFilesSelected?.(multiple ? files : files.slice(0, 1));
+    }
+  }, [compact, multiple, onFilesSelected]);
 
   // 紧凑模式：只显示一个小上传按钮
   if (compact) {
@@ -194,7 +204,7 @@ const UploadZone: React.FC<UploadZoneProps> = ({
       onDragEnter={handleDragEnter}
       onDragLeave={handleDragLeave}
       onDragOver={handleDragOver}
-      onDrop={handleDrop}
+      onDropCapture={handleDrop}
     >
       <Dragger
         customRequest={customRequest}
@@ -230,9 +240,10 @@ const UploadZone: React.FC<UploadZoneProps> = ({
           <p className="diagnostic-upload-formats">
             {formats}
             {traceEnabled && <span className="diagnostic-upload-beta">Trace 分析</span>}
-            {' · '}{multiple ? 'HAR + NetLog 联合诊断' : '单文件'}
+            {' · '}{multiple ? '多文件独立排队' : '单文件'}
           </p>
 
+          <button className="diagnostic-upload-choose" type="button">选择诊断文件</button>
           <div className="diagnostic-upload-badges" aria-label="处理方式">
             <div>
               <ThunderboltOutlined aria-hidden="true" />

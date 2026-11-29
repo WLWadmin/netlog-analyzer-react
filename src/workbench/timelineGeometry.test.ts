@@ -1,6 +1,7 @@
 import {
   hitTestTimelineEvent,
   panTimelineRange,
+  timelineEventOverlapsRange,
   timeToX,
   xToTime,
   zoomTimelineRange,
@@ -40,5 +41,28 @@ describe('timeline geometry', () => {
       timeUs: 1_210,
       trackId: 'frames',
     })).toBeUndefined();
+  });
+
+  it('includes boundary-crossing and zero-duration events without accepting invalid ranges', () => {
+    expect(timelineEventOverlapsRange({
+      startUs: 900,
+      durationUs: 100,
+    }, range)).toBe(true);
+    expect(timelineEventOverlapsRange({
+      startUs: 2_000,
+      durationUs: 0,
+    }, range)).toBe(true);
+    expect(timelineEventOverlapsRange({
+      startUs: 2_001,
+      durationUs: 10,
+    }, range)).toBe(false);
+    expect(timelineEventOverlapsRange({
+      startUs: 1_500,
+      durationUs: -1,
+    }, range)).toBe(false);
+    expect(timelineEventOverlapsRange({
+      startUs: Number.NaN,
+      durationUs: 10,
+    }, range)).toBe(false);
   });
 });

@@ -4,13 +4,16 @@ import type {
   RequestTimeline,
   URLRequest,
 } from './parser';
-import { getTerminalRequestNetError } from './requestNetError';
+import { readRequestNetError } from './requestNetError';
 import { collectRequestOutcome } from './requestOutcome';
 import {
   createStableSequenceFingerprint,
   netlogEventIdentity,
 } from './stableFingerprint';
-import { classifyLifecycleStage } from './requestLifecycle';
+import {
+  classifyLifecycleStage,
+  type LifecycleStageName,
+} from './requestLifecycle';
 import { ChunkedNumericColumn } from '../../workers/chunkedNumericColumn';
 import {
   extractDnsHostFromParams,
@@ -21,6 +24,7 @@ const REQUEST_EVENT_PREVIEW_LIMIT = 30;
 
 interface CompactRequestEvent {
   eventIndex: number;
+  originalEventId?: number;
   time: number;
   type: number;
   typeName: string;
@@ -38,7 +42,7 @@ interface CompactRequestEvent {
   resolvedIp?: string;
   remoteIp?: string;
   identityError?: number;
-  terminalError?: number;
+  netError?: number;
   address?: string;
   durationMs?: number;
 }
@@ -63,6 +67,7 @@ class StringInterner {
 }
 
 class CompactRequestEventStore {
+  private readonly originalEventIds = new Map<number, number>();
   private readonly strings = new StringInterner();
   private readonly time = new ChunkedNumericColumn(Float64Array);
   private readonly type = new ChunkedNumericColumn(Uint32Array);
@@ -80,7 +85,7 @@ class CompactRequestEventStore {
   private readonly resolvedIps = new Map<number, string>();
   private readonly remoteIps = new Map<number, string>();
   private readonly identityErrors = new Map<number, number>();
-  private readonly terminalErrors = new Map<number, number>();
+  private readonly netErrors = new Map<number, number>();
   private readonly addresses = new Map<number, string>();
   private readonly durations = new Map<number, number>();
 
@@ -90,6 +95,7 @@ class CompactRequestEventStore {
 
   push(fact: CompactRequestEvent): void {
     const eventIndex = this.time.length;
+    if (fact.originalEventId !== undefined && fact.originalEventId !== eventIndex) this.originalEventIds.set(eventIndex, fact.originalEventId);
     this.time.push(fact.time);
     this.type.push(fact.type);
     this.typeName.push(this.strings.add(fact.typeName));
@@ -106,7 +112,7 @@ class CompactRequestEventStore {
     if (fact.resolvedIp !== undefined) this.resolvedIps.set(eventIndex, fact.resolvedIp);
     if (fact.remoteIp !== undefined) this.remoteIps.set(eventIndex, fact.remoteIp);
     if (fact.identityError !== undefined) this.identityErrors.set(eventIndex, fact.identityError);
-    if (fact.terminalError !== undefined) this.terminalErrors.set(eventIndex, fact.terminalError);
+    if (fact.netError !== undefined) this.netErrors.set(eventIndex, fact.netError);
     if (fact.address !== undefined) this.addresses.set(eventIndex, fact.address);
     if (fact.durationMs !== undefined) this.durations.set(eventIndex, fact.durationMs);
   }
@@ -116,7 +122,8 @@ class CompactRequestEventStore {
     target = {} as CompactRequestEvent,
   ): CompactRequestEvent {
     target.eventIndex = eventIndex;
-    target.time = this.time.at(eventIndex) || 0;
+    target.originalEventId = this.originalEventIds.get(eventIndex) ?? eventIndex;
+    target.time = this.time.at(eventIndex) ?? 0;
     target.type = this.type.at(eventIndex) || 0;
     target.typeName = this.strings.get(this.typeName.at(eventIndex)) || '';
     target.sourceId = this.sourceId.at(eventIndex) || 0;
@@ -133,25 +140,39 @@ class CompactRequestEventStore {
     target.resolvedIp = this.resolvedIps.get(eventIndex);
     target.remoteIp = this.remoteIps.get(eventIndex);
     target.identityError = this.identityErrors.get(eventIndex);
-    target.terminalError = this.terminalErrors.get(eventIndex);
+    target.netError = this.netErrors.get(eventIndex);
     target.address = this.addresses.get(eventIndex);
     target.durationMs = this.durations.get(eventIndex);
     return target;
   }
 }
 
-interface RequestTimelineState {
-  dnsStart?: number;
-  dnsEnd?: number;
-  connectStart?: number;
-  connectEnd?: number;
-  sslStart?: number;
-  sslEnd?: number;
-  sendStart?: number;
-  sendEnd?: number;
-  headersStart?: number;
-  headersEnd?: number;
-  bodyEnd?: number;
+interface PairedOperationState {
+  stage: LifecycleStageName;
+  sourceId: number;
+  sourceTypeName: string;
+  typeName: string;
+  open: number[];
+  selected?: CompletedOperation;
+  latest?: CompletedOperation;
+}
+
+interface UnorderedOperationState {
+  stage: LifecycleStageName;
+  sourceId: number;
+  sourceTypeName: string;
+  typeName: string;
+  boundaries: Array<{ time: number; phase: 'BEGIN' | 'END' }>;
+}
+
+interface CompletedOperation {
+  stage: LifecycleStageName;
+  sourceId: number;
+  sourceTypeName: string;
+  typeName: string;
+  start: number;
+  end: number;
+  duration: number;
 }
 
 export interface RequestAccumulatorOutput {
@@ -202,9 +223,10 @@ function compactEvent(event: ParsedEvent, eventIndex: number): CompactRequestEve
   const eventStreamId = streamId(params);
   const host = extractDnsHostFromParams(params);
   const identityError = Number(params.net_error ?? params.error_code ?? 0);
-  const terminalError = getTerminalRequestNetError(event);
+  const netError = readRequestNetError(params.net_error);
   return {
     eventIndex,
+    originalEventId: event.originalEventId,
     time: event.time,
     type: event.type,
     typeName: event.typeName,
@@ -224,8 +246,8 @@ function compactEvent(event: ParsedEvent, eventIndex: number): CompactRequestEve
       : {}),
     ...(headers['x-response-sinfo'] ? { remoteIp: headers['x-response-sinfo'] } : {}),
     ...(identityError !== 0 ? { identityError } : {}),
-    ...(terminalError !== null
-      ? { terminalError }
+    ...(netError !== undefined
+      ? { netError }
       : {}),
     ...(typeof params.address === 'string' ? { address: params.address } : {}),
     ...(Number.isFinite(durationMs) ? { durationMs } : {}),
@@ -234,6 +256,7 @@ function compactEvent(event: ParsedEvent, eventIndex: number): CompactRequestEve
 
 function parsedPreview(fact: CompactRequestEvent): ParsedEvent {
   return {
+    originalEventId: fact.originalEventId,
     time: fact.time,
     type: fact.type,
     typeName: fact.typeName,
@@ -249,7 +272,7 @@ function parsedPreview(fact: CompactRequestEvent): ParsedEvent {
       ...(fact.statusCode !== undefined ? { status_code: fact.statusCode } : {}),
       ...(fact.streamId !== undefined ? { stream_id: fact.streamId } : {}),
       ...(fact.host ? { host: fact.host } : {}),
-      ...(fact.identityError !== undefined ? { net_error: fact.identityError } : {}),
+      ...(fact.netError !== undefined ? { net_error: fact.netError } : {}),
       ...(fact.address ? { address: fact.address } : {}),
       ...(fact.durationMs !== undefined ? { duration_ms: fact.durationMs } : {}),
     },
@@ -294,82 +317,256 @@ function sameEventKey(
     && left.sourceId === right.sourceId;
 }
 
-function isDns(fact: CompactRequestEvent): boolean {
-  return fact.sourceTypeName.includes('HOST_RESOLVER')
-    || fact.typeName.includes('DNS_');
-}
-
-function isConnect(fact: CompactRequestEvent): boolean {
-  return fact.typeName.includes('TCP_')
-    || fact.typeName.includes('SOCKET_')
-    || fact.typeName.includes('TRANSPORT_CONNECT_');
-}
-
 function isSsl(fact: CompactRequestEvent): boolean {
   return fact.typeName.includes('SSL_') || fact.typeName.includes('TLS_');
 }
 
-function buildTimeline(
-  request: URLRequest,
-  state: RequestTimelineState,
-): RequestTimeline {
-  const timeline: RequestTimeline = {};
-  if (state.dnsStart !== undefined && state.dnsEnd !== undefined) {
-    timeline.dns = {
-      start: state.dnsStart,
-      end: state.dnsEnd,
-      duration: state.dnsEnd - state.dnsStart,
-    };
-  }
-  if (state.connectStart !== undefined && state.connectEnd !== undefined) {
-    timeline.connect = {
-      start: state.connectStart,
-      end: state.connectEnd,
-      duration: state.connectEnd - state.connectStart,
-    };
-  }
-  if (state.sslStart !== undefined && state.sslEnd !== undefined) {
-    timeline.ssl = {
-      start: state.sslStart,
-      end: state.sslEnd,
-      duration: state.sslEnd - state.sslStart,
-    };
-  }
-  const sendStart = state.sendStart || request.startTime;
-  const sendEnd = state.sendEnd
-    || state.headersStart
-    || state.connectEnd
-    || state.sslEnd;
-  if (sendEnd !== undefined) {
-    timeline.send = {
-      start: sendStart,
-      end: sendEnd,
-      duration: sendEnd - sendStart,
-    };
-  }
-  const waitStart = sendEnd || state.connectEnd || state.sslEnd;
-  const waitEnd = state.headersEnd || state.headersStart;
-  if (waitStart !== undefined && waitEnd !== undefined && waitEnd > waitStart) {
-    timeline.wait = {
-      start: waitStart,
-      end: waitEnd,
-      duration: waitEnd - waitStart,
-    };
-  }
-  const downloadStart = state.headersEnd || state.headersStart;
-  const downloadEnd = state.bodyEnd || request.endTime;
+function selectOperationPair(
+  state: PairedOperationState,
+  start: number,
+  end: number,
+): void {
+  const operation: CompletedOperation = {
+    stage: state.stage,
+    sourceId: state.sourceId,
+    sourceTypeName: state.sourceTypeName,
+    typeName: state.typeName,
+    start,
+    end,
+    duration: end - start,
+  };
   if (
-    downloadStart !== undefined
-    && downloadEnd !== undefined
-    && downloadEnd > downloadStart
+    !state.selected
+    || operation.duration > state.selected.duration
+    || (
+      operation.duration === state.selected.duration
+      && operation.start < state.selected.start
+    )
   ) {
+    state.selected = operation;
+  }
+  if (
+    !state.latest
+    || operation.end > state.latest.end
+    || (
+      operation.end === state.latest.end
+      && operation.start > state.latest.start
+    )
+  ) {
+    state.latest = operation;
+  }
+}
+
+function operationKey(fact: CompactRequestEvent): string {
+  return `${fact.sourceId}:${fact.type}:${fact.typeName}`;
+}
+
+function createPairedOperationState(fact: CompactRequestEvent): PairedOperationState {
+  return {
+    stage: classifyLifecycleStage(parsedPreview(fact)),
+    sourceId: fact.sourceId,
+    sourceTypeName: fact.sourceTypeName,
+    typeName: fact.typeName,
+    open: [],
+  };
+}
+
+function recordOperationBoundary(
+  states: Map<string, PairedOperationState>,
+  fact: CompactRequestEvent,
+): void {
+  if (
+    (fact.phaseName !== 'BEGIN' && fact.phaseName !== 'END')
+    || !Number.isFinite(fact.time)
+  ) {
+    return;
+  }
+  const key = operationKey(fact);
+  const state = states.get(key) || createPairedOperationState(fact);
+  if (fact.phaseName === 'BEGIN') {
+    state.open.push(fact.time);
+  } else {
+    const start = state.open.pop();
+    if (start !== undefined && fact.time >= start) {
+      selectOperationPair(state, start, fact.time);
+    }
+  }
+  states.set(key, state);
+}
+
+function recordUnorderedOperationBoundary(
+  states: Map<string, UnorderedOperationState>,
+  fact: CompactRequestEvent,
+): void {
+  if (
+    (fact.phaseName !== 'BEGIN' && fact.phaseName !== 'END')
+    || !Number.isFinite(fact.time)
+  ) {
+    return;
+  }
+  const key = operationKey(fact);
+  const state = states.get(key) || {
+    stage: classifyLifecycleStage(parsedPreview(fact)),
+    sourceId: fact.sourceId,
+    sourceTypeName: fact.sourceTypeName,
+    typeName: fact.typeName,
+    boundaries: [],
+  };
+  state.boundaries.push({ time: fact.time, phase: fact.phaseName });
+  states.set(key, state);
+}
+
+function completeUnorderedOperations(
+  states: Map<string, UnorderedOperationState>,
+): CompletedOperation[] {
+  const pairedStates = new Map<string, PairedOperationState>();
+  for (const [key, unordered] of states) {
+    const paired: PairedOperationState = {
+      stage: unordered.stage,
+      sourceId: unordered.sourceId,
+      sourceTypeName: unordered.sourceTypeName,
+      typeName: unordered.typeName,
+      open: [],
+    };
+    const boundaries = [...unordered.boundaries].sort((left, right) => (
+      left.time - right.time
+      || (left.phase === right.phase ? 0 : left.phase === 'BEGIN' ? -1 : 1)
+    ));
+    for (const boundary of boundaries) {
+      if (boundary.phase === 'BEGIN') {
+        paired.open.push(boundary.time);
+      } else {
+        const start = paired.open.pop();
+        if (start !== undefined && boundary.time >= start) {
+          selectOperationPair(paired, start, boundary.time);
+        }
+      }
+    }
+    pairedStates.set(key, paired);
+  }
+  return completeOperations(pairedStates);
+}
+
+function completeOperations(
+  states: Map<string, PairedOperationState>,
+): CompletedOperation[] {
+  const completed: CompletedOperation[] = [];
+  for (const state of states.values()) {
+    if (state.selected) completed.push(state.selected);
+    if (state.latest && state.latest !== state.selected) completed.push(state.latest);
+  }
+  return completed;
+}
+
+function longestOperation(
+  operations: CompletedOperation[],
+  predicate: (operation: CompletedOperation) => boolean,
+): CompletedOperation | undefined {
+  let selected: CompletedOperation | undefined;
+  for (const operation of operations) {
+    if (!predicate(operation)) continue;
+    if (
+      !selected
+      || operation.duration > selected.duration
+      || (
+        operation.duration === selected.duration
+        && operation.start < selected.start
+      )
+    ) {
+      selected = operation;
+    }
+  }
+  return selected;
+}
+
+function latestOperation(
+  operations: CompletedOperation[],
+  predicate: (operation: CompletedOperation) => boolean,
+): CompletedOperation | undefined {
+  let selected: CompletedOperation | undefined;
+  for (const operation of operations) {
+    if (!predicate(operation)) continue;
+    if (
+      !selected
+      || operation.end > selected.end
+      || (
+        operation.end === selected.end
+        && operation.start > selected.start
+      )
+    ) {
+      selected = operation;
+    }
+  }
+  return selected;
+}
+
+function phaseInfo(operation: CompletedOperation | undefined) {
+  return operation
+    ? {
+        start: operation.start,
+        end: operation.end,
+        duration: operation.duration,
+      }
+    : undefined;
+}
+
+function buildTimeline(operations: CompletedOperation[]): RequestTimeline {
+  const timeline: RequestTimeline = {};
+  const dns = longestOperation(operations, operation => operation.stage === 'dns');
+  const connect = longestOperation(
+    operations,
+    operation => operation.stage === 'tcp' || operation.stage === 'socket',
+  );
+  const ssl = longestOperation(operations, operation => operation.stage === 'tls');
+  const send = latestOperation(
+    operations,
+    operation => operation.typeName.includes('SEND_REQUEST_')
+      || operation.typeName.includes('HTTP_TRANSACTION_SEND_'),
+  );
+  const headers = latestOperation(
+    operations,
+    operation => operation.typeName.includes('READ_RESPONSE_HEADERS')
+      || operation.typeName.includes('READ_HEADERS'),
+  );
+  const body = latestOperation(
+    operations,
+    operation => operation.typeName.includes('READ_BODY')
+      || operation.typeName.includes('READ_DATA'),
+  );
+
+  if (dns) timeline.dns = phaseInfo(dns);
+  if (connect) timeline.connect = phaseInfo(connect);
+  if (ssl) timeline.ssl = phaseInfo(ssl);
+  if (send) timeline.send = phaseInfo(send);
+  if (send && headers && headers.end > send.end) {
+    timeline.wait = {
+      start: send.end,
+      end: headers.end,
+      duration: headers.end - send.end,
+    };
+  }
+  if (headers && body && body.end > headers.end) {
     timeline.download = {
-      start: downloadStart,
-      end: downloadEnd,
-      duration: downloadEnd - downloadStart,
+      start: headers.end,
+      end: body.end,
+      duration: body.end - headers.end,
     };
   }
   return timeline;
+}
+
+function buildLifecycleStageDurations(
+  operations: CompletedOperation[],
+): Record<string, number> {
+  const durations: Record<string, number> = {};
+  for (const operation of operations) {
+    if (operation.typeName === 'REQUEST_ALIVE') continue;
+    durations[operation.stage] = Math.max(
+      durations[operation.stage] || 0,
+      operation.duration,
+    );
+  }
+  return durations;
 }
 
 export function createRequestAccumulator(options: RequestAccumulatorOptions = {}) {
@@ -377,11 +574,13 @@ export function createRequestAccumulator(options: RequestAccumulatorOptions = {}
     ?? REQUEST_EVENT_PREVIEW_LIMIT;
   const facts = new CompactRequestEventStore();
   const requests = new Map<number, URLRequest>();
-  const requestSeeds = new Map<number, number>();
   const ownerGraph = new Map<number, Set<number>>();
   const dependencies = new Map<number, Set<number>>();
   const sourceTypeNames = new Map<number, string>();
   const outcomes = new Map<number, ReturnType<typeof collectRequestOutcome>>();
+  const requestAliveStarts = new Map<number, number>();
+  let factsChronological = true;
+  let lastFiniteEventTime: number | undefined;
 
   const link = (left: number, right: number) => {
     if (!ownerGraph.has(left)) ownerGraph.set(left, new Set());
@@ -394,8 +593,11 @@ export function createRequestAccumulator(options: RequestAccumulatorOptions = {}
 
   const accept = (event: ParsedEvent) => {
     const fact = compactEvent(event, facts.length);
-    if (event.source.typeName === 'URL_REQUEST') {
-      outcomes.set(event.source.id, collectRequestOutcome(outcomes.get(event.source.id), event, facts.length));
+    if (Number.isFinite(fact.time)) {
+      if (lastFiniteEventTime !== undefined && fact.time < lastFiniteEventTime) {
+        factsChronological = false;
+      }
+      lastFiniteEventTime = fact.time;
     }
     facts.push(fact);
     if (!sourceTypeNames.has(fact.sourceId)) {
@@ -407,7 +609,6 @@ export function createRequestAccumulator(options: RequestAccumulatorOptions = {}
       && fact.url
       && !requests.has(fact.sourceId)
     ) {
-      requestSeeds.set(fact.sourceId, fact.eventIndex);
       requests.set(fact.sourceId, {
         id: fact.sourceId,
         url: fact.url,
@@ -468,27 +669,6 @@ export function createRequestAccumulator(options: RequestAccumulatorOptions = {}
       }
       sourcesByRequest.set(requestId, queue);
     }
-    const lifecycleStates = new Map<
-      number,
-      Map<string, { start: number; end: number }>
-    >();
-    const lifecycleFact = {} as CompactRequestEvent;
-    for (let eventIndex = 0; eventIndex < facts.length; eventIndex += 1) {
-      const fact = facts.at(eventIndex, lifecycleFact);
-      const stage = classifyLifecycleStage(parsedPreview(fact));
-      for (const requestId of requestsByDiagnosticSource.get(fact.sourceId) || []) {
-        if (!lifecycleStates.has(requestId)) lifecycleStates.set(requestId, new Map());
-        const requestStages = lifecycleStates.get(requestId)!;
-        const current = requestStages.get(stage);
-        if (!current) {
-          requestStages.set(stage, { start: fact.time, end: fact.time });
-        } else {
-          current.start = Math.min(current.start, fact.time);
-          current.end = Math.max(current.end, fact.time);
-        }
-      }
-    }
-
     const eventKeyBuckets = new Map<number, number | number[]>();
     const eventOwners = new ChunkedNumericColumn(Float64Array);
     for (let eventIndex = 0; eventIndex < facts.length; eventIndex += 1) {
@@ -505,7 +685,8 @@ export function createRequestAccumulator(options: RequestAccumulatorOptions = {}
       requestIdsForHost.add(request.id);
       requestIdsByHost.set(host, requestIdsForHost);
     }
-    const timelineStates = new Map<number, RequestTimelineState>();
+    const operationStates = new Map<number, Map<string, PairedOperationState>>();
+    const unorderedOperationStates = new Map<number, Map<string, UnorderedOperationState>>();
     const protocolFlags = new Map<number, {
       quic: boolean;
       http2: boolean;
@@ -516,7 +697,7 @@ export function createRequestAccumulator(options: RequestAccumulatorOptions = {}
     const appendRequestSequence = (
       request: URLRequest,
       fact: CompactRequestEvent,
-    ) => {
+    ): boolean => {
       const hash = hashEventKey(request.id, fact);
       const bucket = eventKeyBuckets.get(hash);
       const isDuplicate = (candidateIndex: number) => (
@@ -527,7 +708,7 @@ export function createRequestAccumulator(options: RequestAccumulatorOptions = {}
         (typeof bucket === 'number' && isDuplicate(bucket))
         || (Array.isArray(bucket) && bucket.some(isDuplicate))
       ) {
-        return;
+        return false;
       }
       eventOwners.set(fact.eventIndex, request.id);
       if (bucket === undefined) {
@@ -548,12 +729,8 @@ export function createRequestAccumulator(options: RequestAccumulatorOptions = {}
         || createStableSequenceFingerprint();
       fingerprint.accept(netlogEventIdentity(preview));
       fingerprints.set(request.id, fingerprint);
+      return true;
     };
-
-    for (const [requestId, seedEventIndex] of requestSeeds) {
-      const request = requests.get(requestId);
-      if (request) appendRequestSequence(request, facts.at(seedEventIndex));
-    }
 
     const resolveRequest = (fact: CompactRequestEvent): URLRequest | undefined => {
       if (fact.sourceTypeName === 'URL_REQUEST') return requests.get(fact.sourceId);
@@ -599,7 +776,25 @@ export function createRequestAccumulator(options: RequestAccumulatorOptions = {}
       const fact = facts.at(eventIndex, analysisFact);
       const request = resolveRequest(fact);
       if (!request) continue;
-      appendRequestSequence(request, fact);
+      if (!appendRequestSequence(request, fact)) continue;
+
+      if (fact.sourceTypeName === 'URL_REQUEST') {
+        const preview = parsedPreview(fact);
+        outcomes.set(
+          fact.sourceId,
+          collectRequestOutcome(outcomes.get(fact.sourceId), preview, fact.originalEventId ?? fact.eventIndex),
+        );
+        if (
+          fact.typeName === 'REQUEST_ALIVE'
+          && fact.phaseName === 'BEGIN'
+          && Number.isFinite(fact.time)
+        ) {
+          const previous = requestAliveStarts.get(fact.sourceId);
+          if (previous === undefined || fact.time < previous) {
+            requestAliveStarts.set(fact.sourceId, fact.time);
+          }
+        }
+      }
 
       if (fact.streamId !== undefined) {
         const ids = streamIds.get(request.id) || new Set<number>();
@@ -630,10 +825,6 @@ export function createRequestAccumulator(options: RequestAccumulatorOptions = {}
       if (fact.method && fact.sourceTypeName === 'URL_REQUEST') {
         request.method = fact.method;
       }
-      if (fact.phaseName === 'END') {
-        request.endTime = Math.max(request.endTime || fact.time, fact.time);
-        request.duration = request.endTime - request.startTime;
-      }
       if (
         fact.typeName === 'HTTP_TRANSACTION_READ_RESPONSE_HEADERS'
         || fact.typeName === 'HTTP_TRANSACTION_READ_HEADERS'
@@ -643,62 +834,47 @@ export function createRequestAccumulator(options: RequestAccumulatorOptions = {}
         request.resolvedIp = request.resolvedIp || fact.resolvedIp || null;
         request.remoteIp = request.remoteIp || fact.remoteIp || null;
       }
-      if (fact.terminalError !== undefined) {
-        request.error = fact.terminalError;
-        request.errorDesc = getNetErrorDescription(fact.terminalError);
-        request.status = 'error';
-        if (!connectionFailures.some(failure => (
-          failure.requestId === request.id
-          && failure.error === fact.terminalError
-        ))) {
-          connectionFailures.push({
-            requestId: request.id,
-            url: request.url,
-            error: fact.terminalError,
-            time: fact.time,
-          });
-        }
+      if (factsChronological) {
+        const requestOperations = operationStates.get(request.id) || new Map();
+        recordOperationBoundary(requestOperations, fact);
+        operationStates.set(request.id, requestOperations);
+      } else {
+        const requestOperations = unorderedOperationStates.get(request.id) || new Map();
+        recordUnorderedOperationBoundary(requestOperations, fact);
+        unorderedOperationStates.set(request.id, requestOperations);
       }
-
-      const state = timelineStates.get(request.id) || {};
-      if (isDns(fact)) {
-        if (fact.phaseName === 'BEGIN') state.dnsStart = fact.time;
-        if (fact.phaseName === 'END') state.dnsEnd = fact.time;
-      }
-      if (isConnect(fact)) {
-        if (fact.phaseName === 'BEGIN') state.connectStart = fact.time;
-        if (fact.phaseName === 'END') state.connectEnd = fact.time;
-      }
-      if (isSsl(fact)) {
-        if (fact.phaseName === 'BEGIN') state.sslStart = fact.time;
-        if (fact.phaseName === 'END') state.sslEnd = fact.time;
-      }
-      if (
-        fact.typeName.includes('SEND_REQUEST_')
-        || fact.typeName.includes('HTTP_TRANSACTION_SEND_')
-      ) {
-        if (fact.phaseName === 'BEGIN') state.sendStart = fact.time;
-        if (fact.phaseName === 'END') state.sendEnd = fact.time;
-      }
-      if (
-        fact.typeName.includes('READ_RESPONSE_HEADERS')
-        || fact.typeName.includes('READ_HEADERS')
-      ) {
-        if (fact.phaseName === 'BEGIN') state.headersStart = fact.time;
-        if (fact.phaseName === 'END') state.headersEnd = fact.time;
-      }
-      if (
-        (fact.typeName.includes('READ_BODY') || fact.typeName.includes('READ_DATA'))
-        && fact.phaseName === 'END'
-      ) {
-        state.bodyEnd = fact.time;
-      }
-      timelineStates.set(request.id, state);
     }
 
     const output = Array.from(requests.values());
     for (const request of output) {
       request.outcome = outcomes.get(request.id);
+      // Intermediate job/socket errors remain evidence, but only the latest
+      // URL_REQUEST lifetime result may enter final-failure consumers.
+      if (request.outcome?.state === 'failed' && request.outcome.terminalCode !== undefined
+        && request.outcome.terminalTime !== undefined) {
+        request.error = request.outcome.terminalCode;
+        request.errorDesc = getNetErrorDescription(request.error);
+        request.status = 'error';
+        connectionFailures.push({
+          requestId: request.id, url: request.url, error: request.error,
+          time: request.outcome.terminalTime,
+        });
+      } else if (request.outcome?.state === 'succeeded') {
+        request.status = request.statusCode !== undefined ? String(request.statusCode) : 'completed';
+      } else if (request.outcome?.state === 'cancelled') {
+        request.status = 'cancelled';
+      }
+      if (
+        request.outcome?.terminalTime !== undefined
+        && Number.isFinite(request.outcome.terminalTime)
+      ) {
+        const lifecycleStart = requestAliveStarts.get(request.id) ?? request.startTime;
+        if (request.outcome.terminalTime >= lifecycleStart) {
+          request.startTime = lifecycleStart;
+          request.endTime = request.outcome.terminalTime;
+          request.duration = request.endTime - request.startTime;
+        }
+      }
       request.eventSequenceFingerprint = fingerprints.get(request.id)?.finish();
       request.relatedSourceIds = sourcesByRequest.get(request.id) || [request.id];
       request.relatedSourceTypeNames = Array.from(new Set(
@@ -706,11 +882,11 @@ export function createRequestAccumulator(options: RequestAccumulatorOptions = {}
           .map(sourceId => sourceTypeNames.get(sourceId))
           .filter((name): name is string => Boolean(name)),
       ));
-      request.lifecycleStageDurations = Object.fromEntries(
-        Array.from(lifecycleStates.get(request.id)?.entries() || [])
-          .map(([stage, range]) => [stage, Math.max(0, range.end - range.start)]),
-      );
-      request.timeline = buildTimeline(request, timelineStates.get(request.id) || {});
+      const completedOperations = factsChronological
+        ? completeOperations(operationStates.get(request.id) || new Map())
+        : completeUnorderedOperations(unorderedOperationStates.get(request.id) || new Map());
+      request.lifecycleStageDurations = buildLifecycleStageDurations(completedOperations);
+      request.timeline = buildTimeline(completedOperations);
       const flags = protocolFlags.get(request.id);
       if (flags?.quic) {
         request.protocol = 'QUIC';
