@@ -59,6 +59,15 @@ function entry(overrides: Partial<HarRequestEntry>): HarRequestEntry {
 }
 
 describe('buildHarIssueClusters', () => {
+  it('resolves representative requests by id when entries are a non-contiguous subset', () => {
+    const clusters = buildHarIssueClusters([
+      entry({ id: 5, status: 500, isFailed: true, domain: 'a.example', url: 'https://a.example/api-five' }),
+      entry({ id: 9, status: 500, isFailed: true, domain: 'a.example', url: 'https://a.example/api-nine' }),
+    ]);
+    const evidence = clusters[0].evidence.find(item => item.label === '代表请求');
+    expect(evidence?.value).toContain('a.example/api-five');
+  });
+
   it.each([1, 3])('describes %i ERR_CONNECTION_RESET request(s) as failures rather than slow connections', count => {
     const clusters = buildHarIssueClusters(Array.from({ length: count }, (_, id) => entry({
       id,

@@ -2,6 +2,7 @@ import { capturedOSFromMetadata } from './capturedOS';
 import { SLOW_REQUEST_MS } from '../../constants/analysisThresholds';
 import { EVENT_TYPES, SOURCE_TYPES, PHASE } from './constants';
 import { classifySslIssueCategory } from './errorClassifier';
+import { createPeakConcurrencyTracker } from './concurrency';
 import type {
   AnalysisResult,
   DnsRecord,
@@ -594,7 +595,7 @@ export function createNetlogStreamingAnalyzer(options: NetlogStreamingAnalyzerOp
     };
     const diagnosticContextIndex = createDiagnosticContextIndexBuilder();
   const sourceIds = new Set<number>();
-  const activeSources = new Set<number>();
+  const concurrencyTracker = createPeakConcurrencyTracker();
   const eventsPreview: ParsedEvent[] = [];
   const unknownEventTypes = new Set<number>();
   const unknownSourceTypes = new Set<number>();
@@ -784,9 +785,9 @@ export function createNetlogStreamingAnalyzer(options: NetlogStreamingAnalyzerOp
     sourceIds.add(sourceId);
     if (parsed.time < result.timeRange.start) result.timeRange.start = parsed.time;
     if (parsed.time > result.timeRange.end) result.timeRange.end = parsed.time;
-    if (parsed.source.typeName === 'URL_REQUEST' && parsed.phaseName === 'BEGIN') activeSources.add(sourceId);
-    if (parsed.source.typeName === 'URL_REQUEST' && parsed.phaseName === 'END') activeSources.delete(sourceId);
-    result.peakConcurrency = Math.max(result.peakConcurrency, activeSources.size);
+    if (parsed.source.typeName === 'URL_REQUEST' && (parsed.phaseName === 'BEGIN' || parsed.phaseName === 'END')) {
+      concurrencyTracker.observe(parsed.phaseName, sourceId, parsed.time);
+    }
 
     if (isKeyEvent(parsed) && eventsPreview.length < MAX_EVENTS_PREVIEW) {
       eventsPreview.push(parsed);
@@ -930,6 +931,7 @@ export function createNetlogStreamingAnalyzer(options: NetlogStreamingAnalyzerOp
       }
 
     quality.restrict(result);
+    result.peakConcurrency = concurrencyTracker.finish();
     result.totalEvents = seenEvents;
     return { result, eventsPreview, meta };
   };

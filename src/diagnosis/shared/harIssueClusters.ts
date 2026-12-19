@@ -261,6 +261,7 @@ function representativeIds(items: Array<{ entry: HarRequestEntry; issue: HarRequ
 }
 
 export function buildHarIssueClusters(entries: HarRequestEntry[], options?: { maxPrimaryClusters?: number }): HarIssueCluster[] {
+  const entryById = new Map(entries.map(entry => [entry.id, entry]));
   const groups = new Map<string, Array<{ entry: HarRequestEntry; issue: HarRequestIssue; category: HarIssueCategory; evidenceLevel: HarEvidenceLevel; requiresNetLog: boolean }>>();
   entries.forEach(entry => {
     const issue = getHarRequestIssue(entry);
@@ -308,7 +309,10 @@ export function buildHarIssueClusters(entries: HarRequestEntry[], options?: { ma
         { label: '涉及域名', value: domains.join('、'), source: 'derived' as const },
         { label: '耗时覆盖', value: `${durations.length}/${items.length}`, source: 'derived' as const },
         { label: '最大耗时', value: maxDurationMs === undefined ? '无可用数据' : maxDurationMs === 0 ? '0ms' : formatHarTime(maxDurationMs), source: 'har' as const, requestIds: representativeRequestIds },
-        { label: '代表请求', value: representativeRequestIds.map(id => `#${id + 1} ${safeRequestName(entries[id])}`).join('；'), source: 'har' as const, requestIds: representativeRequestIds },
+        { label: '代表请求', value: representativeRequestIds.map(id => {
+          const entry = entryById.get(id);
+          return `#${id + 1} ${entry ? safeRequestName(entry) : '未知请求'}`;
+        }).join('；'), source: 'har' as const, requestIds: representativeRequestIds },
       ],
       roleHints: roles as HarIssueCluster['roleHints'],
       requiresNetLog: items.some(item => item.requiresNetLog),

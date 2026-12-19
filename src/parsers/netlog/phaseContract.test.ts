@@ -172,6 +172,17 @@ describe('official phase lifecycle evidence', () => {
     for (const result of await threeResults(events)) expect(result.peakConcurrency).toBe(2);
   });
 
+  it('ignores URL_REQUEST BEGIN without END when measuring peak concurrency', async () => {
+    const events = [
+      start(),
+      event(20, 9001, 1, 11, 8001, { url: 'https://abandoned.example.invalid/' }),
+      event(30, 9002, 2, 7, 8001, { net_error: 0 }),
+      event(40, 9001, 1, 13, 8001, { url: 'https://third.example.invalid/' }),
+      event(50, 9002, 2, 13, 8001, { net_error: 0 }),
+    ];
+    for (const result of await threeResults(events)) expect(result.peakConcurrency).toBe(1);
+  });
+
   it('keeps numeric filters, Source Chain, Raw Evidence and multibyte detail consistent', async () => {
     const events = [start(), event(20, 9003, 0, 8, 8002, { source_dependency: { id: 7 } }), event(30, 9002, 2)];
     const file = fileFor(events, constants);

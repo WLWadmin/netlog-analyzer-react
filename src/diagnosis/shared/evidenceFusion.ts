@@ -83,7 +83,18 @@ function buildCounterEvidence(har: DiagnosisObservation[], netlog: DiagnosisObse
     Boolean(item.subject.domain && harDomains.has(item.subject.domain.toLowerCase()))
   );
   const netlogServerOrPerformance = netlog.filter(item => item.category === 'server' || item.category === 'performance');
-  const hasStrongCorrelation = correlations.some(item => item.score >= 0.9);
+  // 反证必须绑定到产生它的 HAR 观察请求及对应 NetLog source，不能借用无关请求的强关联。
+  const harRequestIds = new Set(harServerOrTtfb
+    .map(item => item.subject.requestId)
+    .filter((id): id is number => id !== undefined));
+  const netlogSourceIds = new Set(netlog
+    .map(item => item.subject.sourceId)
+    .filter((id): id is number => id !== undefined));
+  const hasStrongCorrelation = correlations.some(item => (
+    item.score >= 0.9
+    && harRequestIds.has(item.harRequestId)
+    && (netlogSourceIds.size === 0 || item.netlogSourceIds.some(id => netlogSourceIds.has(id)))
+  ));
   if (!hasStrongCorrelation || harServerOrTtfb.length === 0 || netlogNetworkFailures.length > 0 || netlogServerOrPerformance.length > 0) return [];
   const domains = Array.from(new Set(harServerOrTtfb.map(item => item.subject.domain).filter(Boolean)));
   return [{

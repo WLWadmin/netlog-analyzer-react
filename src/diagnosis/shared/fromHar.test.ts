@@ -232,6 +232,48 @@ describe('HAR request span coverage', () => {
   });
 });
 
+describe('HAR quality timing availability', () => {
+  const harEntry = (overrides: Record<string, unknown> = {}) => ({
+    startedDateTime: '2026-10-28T00:00:00.000Z',
+    time: 100,
+    request: { url: 'https://example.test/api', headers: [] },
+    response: { status: 200, headers: [], content: {} },
+    timings: { blocked: 0, dns: 10, connect: 20, ssl: 10, send: 0, wait: 70, receive: 0 },
+    ...overrides,
+  });
+
+  it('does not treat cache hits, connection reuse or plain HTTP as missing timing', () => {
+    const first = harEntry();
+    const reused = harEntry({
+      timings: { blocked: 0, dns: -1, connect: -1, ssl: -1, send: 0, wait: 60, receive: 0 },
+      _connectionId: '7',
+    });
+    const cached = harEntry({
+      timings: { blocked: 0, dns: -1, connect: -1, ssl: -1, send: 0, wait: 5, receive: 0 },
+      response: { status: 200, headers: [], content: {}, _fromDiskCache: true },
+    });
+    const plain = harEntry({
+      request: { url: 'http://example.test/plain', headers: [] },
+      timings: { blocked: 0, dns: 10, connect: 20, ssl: -1, send: 0, wait: 70, receive: 0 },
+    });
+    const parsed = parseHar({ log: { entries: Array.from({ length: 6 }, () => first).concat(
+      Array.from({ length: 6 }, () => reused), Array.from({ length: 6 }, () => cached), plain,
+    ) } });
+    expect(checkHarQuality(parsed).issues.some(issue => issue.message === '大量 timing 数据缺失')).toBe(false);
+  });
+
+  it('still reports genuinely unavailable wait timing', () => {
+    const missingWait = () => harEntry({
+      timings: { blocked: 0, dns: 10, connect: 20, ssl: 10, send: 0, wait: -1, receive: 5 },
+    });
+    const entries = Array.from({ length: 6 }, () => harEntry()).concat(Array.from({ length: 4 }, missingWait));
+    const parsed = parseHar({ log: { entries } });
+    expect(checkHarQuality(parsed).issues).toContainEqual(expect.objectContaining({
+      message: '大量 timing 数据缺失',
+    }));
+  });
+});
+
 it('omits the aggregate browser queue interval when some request durations are unknown', () => {
   const parsed = parseHar({ log: { entries: Array.from({ length: 20 }, (_, index) => ({
     request: { url: `https://example.test/queue-${index}`, headers: [] },

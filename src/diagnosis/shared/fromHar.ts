@@ -1409,11 +1409,33 @@ export function checkHarQuality(result: HarAnalysisResult): CollectionQuality {
   }
 
   // 检查 timing 可用性
+  // Chrome 对缓存命中、连接复用、DNS 缓存及明文 HTTP 会写 -1/-1，属正常语义而非采集缺失；
+  // 只有无法由这些语义解释的缺失才视为 timing 不完整。
+  const seenConnectionIds = new Set<string>();
+  const seenHosts = new Set<string>();
   const entriesWithMissingTimings = result.entries.filter(e => {
-    const availability = e.timingAvailability;
-    return availability
-      ? availability.dns === false || availability.connect === false || availability.ssl === false || availability.wait === false
-      : e.timings.dns < 0 || e.timings.connect < 0 || e.timings.ssl < 0 || e.timings.wait < 0;
+    const availability = e.timingAvailability ?? {
+      dns: e.timings.dns >= 0,
+      connect: e.timings.connect >= 0,
+      ssl: e.timings.ssl >= 0,
+      wait: e.timings.wait >= 0,
+    };
+    const cache = e.cacheInfo;
+    const cacheServed = Boolean(cache && (
+      cache.fromCache || cache.fromDiskCache || cache.fromMemoryCache
+      || cache.fromServiceWorker || cache.fromPrefetchCache || cache.status304
+    ));
+    const connectionReused = Boolean(e.connectionId) && seenConnectionIds.has(e.connectionId!);
+    const hostKey = e.domain || e.remoteAddress;
+    const hostResolvedEarlier = Boolean(hostKey) && seenHosts.has(hostKey);
+    if (e.connectionId) seenConnectionIds.add(e.connectionId);
+    if (hostKey) seenHosts.add(hostKey);
+
+    if (availability.wait === false) return true;
+    if (availability.dns === false && !cacheServed && !connectionReused && !hostResolvedEarlier) return true;
+    if (availability.connect === false && !cacheServed && !connectionReused) return true;
+    const plainHttp = /^http:\/\//i.test(e.url);
+    return availability.ssl === false && !plainHttp && !cacheServed && !connectionReused;
   });
   if (entriesWithMissingTimings.length > result.totalRequests * 0.3) {
     issues.push({

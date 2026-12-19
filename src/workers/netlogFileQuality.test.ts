@@ -52,6 +52,15 @@ describe('NetLog stream file quality', () => {
   ])('rejects detected syntax/structure damage across chunks: %s', async text => {
     await expect(buildNetlogCompactEventIndex(fileFor(text))).rejects.toBeInstanceOf(FileQualityError);
   });
+  it('reports bytesRead in UTF-8 bytes rather than decoded characters', async () => {
+    const text = '{"events":[{"time":1,"type":1,"source":{"id":1,"type":2},"params":{"host":"中文.example.com"}}]}';
+    const expectedBytes = new TextEncoder().encode(text).byteLength;
+    expect(expectedBytes).toBeGreaterThan(text.length);
+    const meta = { bytesRead: 0, parsedEvents: 0, skippedEvents: 0, reachedEventsEnd: false };
+    for await (const event of scanNetlogEventJson(fileFor(text).stream(), meta)) JSON.parse(event);
+    expect(meta.bytesRead).toBe(expectedBytes);
+  });
+
   it('scans metadata after the events array and accepts root arrays', async () => {
     const fields: string[] = [];
     await expect(buildNetlogCompactEventIndex(fileFor('{"events":[],"constants":{"timeTickOffset":10}}'), {

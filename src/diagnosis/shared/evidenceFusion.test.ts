@@ -87,6 +87,17 @@ describe('evidenceFusion', () => {
     expect(fusion.limitations.join('\n')).toContain('反证只能降低某类根因置信度');
   });
 
+  it('does not add counter evidence from a strong correlation bound to another request', () => {
+    const fusion = fuseDiagnosisEvidence({
+      harObservations: [observation({ category: 'server', fact: 'TTFB 慢' })],
+      netlogObservations: [],
+      correlations: [correlation({ harRequestId: 99, netlogSourceIds: [10] })],
+      baseConfidence: 'high',
+    });
+
+    expect(fusion.counterEvidence).toEqual([]);
+  });
+
   it('does not raise confidence from a weak correlation with a different category', () => {
     const fusion = fuseDiagnosisEvidence({
       harObservations: [observation({ category: 'server' })],

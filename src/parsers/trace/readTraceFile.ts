@@ -276,13 +276,16 @@ export async function readTraceFileForWorker(
   }
 
   options.onProgress?.({ phase: 'parsing-json' });
+  const jsonText = chunks.join('');
+  // Release chunk references before parsing so JSON.parse does not coexist with
+  // the chunk array and the joined string at peak memory.
+  chunks.length = 0;
   let parsed: unknown;
   try {
-    parsed = parseJson(chunks.join(''));
+    parsed = parseJson(jsonText);
   } catch {
     throwTraceError('TRACE_JSON_INVALID', 'parsing-json', 'Trace JSON 不完整或损坏');
   }
-  chunks.length = 0;
 
   options.onProgress?.({ phase: 'validating-trace' });
   const classification = classifyParsedTraceSource(parsed, maxEvents);

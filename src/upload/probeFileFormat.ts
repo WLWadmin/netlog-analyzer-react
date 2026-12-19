@@ -13,7 +13,9 @@ const ZIP_SIGNATURES = [
 const GZIP_SIGNATURE = [0x1f, 0x8b];
 const MAX_COMPRESSED_BYTES = 64 * 1024 * 1024;
 const MAX_LOG_PROBE_BYTES = 64 * 1024;
-const DEFAULT_JSON_PROBE_BYTES = 4 * 1024 * 1024;
+// Trace/HAR/NetLog exporters may place large metadata members before the
+// identifying root member (traceEvents / log.entries); probe far enough to see it.
+const DEFAULT_JSON_PROBE_BYTES = 16 * 1024 * 1024;
 const PROBE_CHUNK_BYTES = 64 * 1024;
 const LOG_LINE_PATTERN = /^\[[^\]]+\]\s+(Info|Error|Warn|Debug)\b/;
 

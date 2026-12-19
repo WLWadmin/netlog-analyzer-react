@@ -890,10 +890,15 @@ export class MinimalTraceAggregator implements TraceAggregatorPort<TraceContextR
       [...new Set(ids)].filter(id => returnedEvidenceIds.has(id)).slice(0, 32)
     );
     const warnings = [...state.warnings].sort();
-    const frameIdentityInputs = [...hierarchy.frames.values()].map(frame => ({
-      frame,
-      primaryEventIndex: Math.min(...frame.evidenceIndexes),
-    })).sort((left, right) => (
+    const frameIdentityInputs = [...hierarchy.frames.values()].map(frame => {
+      // Avoid spreading evidenceIndexes into Math.min: large frames can exceed
+      // the engine argument limit.
+      let primaryEventIndex = Number.POSITIVE_INFINITY;
+      for (const index of frame.evidenceIndexes) {
+        if (index < primaryEventIndex) primaryEventIndex = index;
+      }
+      return { frame, primaryEventIndex };
+    }).sort((left, right) => (
       left.primaryEventIndex - right.primaryEventIndex
       || left.frame.frameId.localeCompare(right.frame.frameId)
     ));

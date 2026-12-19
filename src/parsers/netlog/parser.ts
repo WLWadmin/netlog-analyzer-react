@@ -9,6 +9,7 @@ import {
 } from '../shared/rootFormatGuard';
 import { hashStableValue, netlogEventIdentity } from './stableFingerprint';
 import { createRequestAccumulator } from './requestAccumulator';
+import { createPeakConcurrencyTracker } from './concurrency';
 import { fatalFileQuality, FileQualityError, readNetlogTime } from '../shared/fileQuality';
 import { createNetlogEventQuality } from './eventQuality';
 import type { RequestOutcomeEvidence } from './requestOutcome';
@@ -1046,30 +1047,14 @@ function parsePolledData(polledData: any, r: AnalysisResult) {
 }
 
 function calculatePeakConcurrency(events: ParsedEvent[]): number {
-  // Track active sources by their BEGIN/END phases
-  const sourceStates = new Map<number, boolean>();
-  let peak = 0;
-  let current = 0;
-
-  // Sort events by time
+  // 与流式解析共用同一并发口径：仅统计已闭合的 BEGIN→END 区间。
+  const tracker = createPeakConcurrencyTracker();
   const sorted = [...events].sort((a, b) => a.time - b.time);
-
   for (const evt of sorted) {
     if (evt.source.typeName !== 'URL_REQUEST') continue;
-    const sid = evt.source.id;
-    const wasActive = sourceStates.get(sid) || false;
-
-    if (evt.phaseName === "BEGIN" && !wasActive) {
-      sourceStates.set(sid, true);
-      current++;
-      if (current > peak) peak = current;
-    } else if (evt.phaseName === "END" && wasActive) {
-      sourceStates.set(sid, false);
-      current--;
-    }
+    tracker.observe(evt.phaseName, evt.source.id, evt.time);
   }
-
-  return peak;
+  return tracker.finish();
 }
 
 function categorizeEvent(evt: ParsedEvent, r: AnalysisResult) {

@@ -253,6 +253,17 @@ describe('probeFileFormat', () => {
     expect(Math.max(...processedBytes)).toBeLessThanOrEqual(256 * 1024);
   });
 
+  it('detects traceEvents that appear after more than 4 MiB of leading metadata', async () => {
+    const file = new File([
+      `{"metadata":"${'x'.repeat(5 * 1024 * 1024)}","traceEvents":[]}`,
+    ], 'late-events.json');
+
+    const outcome = await probeFileFormat(file);
+    expect(parserKinds(outcome)).toEqual([
+      ['chromium-performance-trace@1', 'definite-match'],
+    ]);
+  });
+
   it('does not scan an unknown JSON file beyond the probe budget', async () => {
     const onProgress = jest.fn();
     const file = new File([

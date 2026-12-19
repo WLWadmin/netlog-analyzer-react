@@ -36,7 +36,17 @@ function describeTextPrefix(text: string) {
   };
 }
 
-async function* streamToTextChunks(source: TextChunkSource, options: NetlogStreamScanOptions): AsyncGenerator<string> {
+interface DecodedTextChunk {
+  text: string;
+  // Raw source byte length; progress and largeFileMode.bytesRead are documented in bytes.
+  bytes: number;
+}
+
+function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
+async function* streamToTextChunks(source: TextChunkSource, options: NetlogStreamScanOptions): AsyncGenerator<DecodedTextChunk> {
   const decoder = new TextDecoder();
   let loggedFirstChunk = false;
 
@@ -52,7 +62,7 @@ async function* streamToTextChunks(source: TextChunkSource, options: NetlogStrea
             ...describeTextPrefix(chunk),
           });
         }
-        yield chunk;
+        yield { text: chunk, bytes: utf8ByteLength(chunk) };
       } else {
         const decoded = decoder.decode(chunk, { stream: true });
         if (!loggedFirstChunk) {
@@ -64,11 +74,12 @@ async function* streamToTextChunks(source: TextChunkSource, options: NetlogStrea
             ...describeTextPrefix(decoded),
           });
         }
-        yield decoded;
+        yield { text: decoded, bytes: chunk.byteLength };
       }
     }
     const tail = decoder.decode();
-    if (tail) yield tail;
+    // The decoder tail completes bytes already counted from the raw chunk.
+    if (tail) yield { text: tail, bytes: 0 };
     return;
   }
 
@@ -87,7 +98,7 @@ async function* streamToTextChunks(source: TextChunkSource, options: NetlogStrea
             ...describeTextPrefix(value),
           });
         }
-        yield value;
+        yield { text: value, bytes: utf8ByteLength(value) };
       } else {
         const decoded = decoder.decode(value, { stream: true });
         if (!loggedFirstChunk) {
@@ -99,11 +110,11 @@ async function* streamToTextChunks(source: TextChunkSource, options: NetlogStrea
             ...describeTextPrefix(decoded),
           });
         }
-        yield decoded;
+        yield { text: decoded, bytes: value.byteLength };
       }
     }
     const tail = decoder.decode();
-    if (tail) yield tail;
+    if (tail) yield { text: tail, bytes: 0 };
   } finally {
     reader.releaseLock();
   }
@@ -155,8 +166,9 @@ export async function* scanNetlogEventJson(
     capturedValueBuffer = '';
   };
 
-  for await (const chunk of streamToTextChunks(source, options)) {
-    meta.bytesRead += chunk.length;
+  for await (const piece of streamToTextChunks(source, options)) {
+    const chunk = piece.text;
+    meta.bytesRead += piece.bytes;
     options.onProgress?.(meta.bytesRead, meta.parsedEvents);
 
     for (const ch of chunk) {

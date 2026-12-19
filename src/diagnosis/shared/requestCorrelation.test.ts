@@ -165,6 +165,41 @@ describe('requestCorrelation', () => {
     expect(correlation.conflicts).toEqual([]);
   });
 
+  it('normalizes trailing slashes when matching origin and path', () => {
+    const context = buildTimeAlignmentContext([har({})], [req({})]);
+    const correlation = correlateHarRequestToNetlog(
+      har({ url: 'https://api.example.test/v1/resource/' }),
+      [req({ url: 'https://api.example.test/v1/resource' })],
+      context,
+    );
+
+    expect(correlation.level).toBe('same-origin-path-method');
+    expect(correlation.score).toBe(0.9);
+  });
+
+  it('down-weights candidates whose HTTP method conflicts', () => {
+    const context = buildTimeAlignmentContext([har({ method: 'POST' })], [req({ method: 'GET' })]);
+    const correlation = correlateHarRequestToNetlog(har({ method: 'POST' }), [req({ method: 'GET' })], context);
+
+    expect(correlation.level).toBe('same-host-path');
+    expect(correlation.score).toBeLessThan(0.75);
+  });
+
+  it('batch correlation keeps host grouping semantics across many candidates', () => {
+    const context = buildTimeAlignmentContext([har({ id: 1 })], [req({})]);
+    const correlations = correlateHarRequestsToNetlog([
+      har({ id: 1 }),
+      har({ id: 2, url: 'https://other.example.test/a', domain: 'other.example.test' }),
+    ], [
+      req({ id: 10 }),
+      req({ id: 11, url: 'https://other.example.test/a', method: 'POST' }),
+    ], context);
+
+    expect(correlations[0].primaryNetlogSourceId).toBe(10);
+    expect(correlations[1].level).toBe('same-host-path');
+    expect(correlations[1].score).toBeLessThan(0.9);
+  });
+
   it('summarizes strong, weak and none correlation rates', () => {
     const context = buildTimeAlignmentContext([har({ id: 1 }), har({ id: 2, url: 'https://b.example.test/a' })], [req({})]);
     const correlations = correlateHarRequestsToNetlog([

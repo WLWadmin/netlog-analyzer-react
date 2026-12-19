@@ -41,11 +41,16 @@ const LEVEL_SCORE: Record<CorrelationLevel, number> = {
   none: 0,
 };
 
+function normalizePath(pathname: string): string {
+  const path = pathname || '/';
+  return path.length > 1 ? path.replace(/\/+$/, '') || '/' : path;
+}
+
 function safeParts(url: string, method = 'GET'): SafeParts {
   try {
     const parsed = new URL(url);
     const normalizedMethod = method.toUpperCase();
-    const path = parsed.pathname || '/';
+    const path = normalizePath(parsed.pathname);
     const origin = parsed.origin.toLowerCase();
     const host = parsed.hostname.toLowerCase();
     return {
@@ -69,19 +74,52 @@ function safeParts(url: string, method = 'GET'): SafeParts {
   }
 }
 
-function timeDeltaMs(har: HarRequestEntry, request: URLRequest, timeContext: TimeAlignmentContext): number | undefined {
-  if (!timeContext.enabled || !Number.isFinite(har.startMs) || !Number.isFinite(request.startTime)) return undefined;
-  const netlogStart = netlogTimeToEpochMs(request.startTime, timeContext);
-  if (netlogStart === undefined) return undefined;
-  return Math.abs(har.startMs - netlogStart);
+interface PreparedCandidate {
+  request: URLRequest;
+  parts: SafeParts;
+  // NetLog 请求的绝对起始时间（仅当 clock context 已验证时存在）。
+  netlogEpochMs?: number;
 }
 
-function compareCandidate(har: HarRequestEntry, request: URLRequest, timeContext: TimeAlignmentContext) {
-  const harParts = safeParts(har.url, har.method);
-  const requestParts = safeParts(request.url, request.method);
+// 预计算每条 NetLog 请求的规范化 URL 与绝对时间，避免关联时 O(HAR×NetLog) 重复解析。
+export interface RequestCorrelationIndex {
+  byHost: Map<string, PreparedCandidate[]>;
+}
+
+export function createRequestCorrelationIndex(
+  netlogRequests: URLRequest[],
+  timeContext: TimeAlignmentContext,
+): RequestCorrelationIndex {
+  const byHost = new Map<string, PreparedCandidate[]>();
+  for (const request of netlogRequests) {
+    const parts = safeParts(request.url, request.method);
+    if (!parts.host) continue;
+    const netlogEpochMs = timeContext.enabled && Number.isFinite(request.startTime)
+      ? netlogTimeToEpochMs(request.startTime, timeContext)
+      : undefined;
+    const list = byHost.get(parts.host) || [];
+    list.push({ request, parts, netlogEpochMs });
+    byHost.set(parts.host, list);
+  }
+  return { byHost };
+}
+
+function timeDeltaMs(har: HarRequestEntry, candidate: PreparedCandidate, timeContext: TimeAlignmentContext): number | undefined {
+  if (!timeContext.enabled || !Number.isFinite(har.startMs) || candidate.netlogEpochMs === undefined) return undefined;
+  return Math.abs(har.startMs - candidate.netlogEpochMs);
+}
+
+function compareCandidate(
+  har: HarRequestEntry,
+  harParts: SafeParts,
+  candidate: PreparedCandidate,
+  timeContext: TimeAlignmentContext,
+) {
+  const request = candidate.request;
+  const requestParts = candidate.parts;
   const conflicts: string[] = [];
   const reasons: string[] = [];
-  const delta = timeDeltaMs(har, request, timeContext);
+  const delta = timeDeltaMs(har, candidate, timeContext);
 
   if (harParts.method !== requestParts.method) conflicts.push(`method 不一致：HAR=${harParts.method}, NetLog=${requestParts.method}`);
   if (harParts.host !== requestParts.host) conflicts.push('host 不一致');
@@ -102,14 +140,12 @@ function compareCandidate(har: HarRequestEntry, request: URLRequest, timeContext
     reasons.push('仅 host 一致，只能作为 supporting evidence');
   }
 
-  if (level !== 'none' && harParts.method !== requestParts.method) {
-    level = level === 'same-host-only' ? 'same-host-only' : 'same-host-path';
-  }
-
+  // method 冲突的请求即使路径一致也只能作为弱候选，避免 GET/POST 同路径被当成准强关联。
+  const methodMismatch = level !== 'none' && harParts.method !== requestParts.method;
   return {
     request,
     level,
-    score: LEVEL_SCORE[level],
+    score: LEVEL_SCORE[level] * (methodMismatch ? 0.5 : 1),
     reasons,
     conflicts,
     timeDeltaMs: delta,
@@ -117,13 +153,15 @@ function compareCandidate(har: HarRequestEntry, request: URLRequest, timeContext
   };
 }
 
-export function correlateHarRequestToNetlog(
+function correlateWithIndex(
   harEntry: HarRequestEntry,
-  netlogRequests: URLRequest[],
-  timeContext: TimeAlignmentContext
+  index: RequestCorrelationIndex,
+  timeContext: TimeAlignmentContext,
 ): RequestCorrelation {
-  const compared = netlogRequests
-    .map(request => compareCandidate(harEntry, request, timeContext))
+  const harParts = safeParts(harEntry.url, harEntry.method);
+  const candidates = harParts.host ? index.byHost.get(harParts.host) ?? [] : [];
+  const compared = candidates
+    .map(candidate => compareCandidate(harEntry, harParts, candidate, timeContext))
     .filter(item => item.level !== 'none')
     .sort((a, b) => b.score - a.score
       || (a.timeDeltaMs ?? Number.POSITIVE_INFINITY) - (b.timeDeltaMs ?? Number.POSITIVE_INFINITY)
@@ -139,7 +177,7 @@ export function correlateHarRequestToNetlog(
       score: 0,
       reasons: [],
       conflicts: ['没有找到可关联的 NetLog URL_REQUEST'],
-      safeKey: safeParts(harEntry.url, harEntry.method).safeKey,
+      safeKey: harParts.safeKey,
     };
   }
 
@@ -165,12 +203,21 @@ export function correlateHarRequestToNetlog(
   };
 }
 
+export function correlateHarRequestToNetlog(
+  harEntry: HarRequestEntry,
+  netlogRequests: URLRequest[],
+  timeContext: TimeAlignmentContext
+): RequestCorrelation {
+  return correlateWithIndex(harEntry, createRequestCorrelationIndex(netlogRequests, timeContext), timeContext);
+}
+
 export function correlateHarRequestsToNetlog(
   harEntries: HarRequestEntry[],
   netlogRequests: URLRequest[],
   timeContext: TimeAlignmentContext
 ): RequestCorrelation[] {
-  return harEntries.map(entry => correlateHarRequestToNetlog(entry, netlogRequests, timeContext));
+  const index = createRequestCorrelationIndex(netlogRequests, timeContext);
+  return harEntries.map(entry => correlateWithIndex(entry, index, timeContext));
 }
 
 export function summarizeRequestCorrelations(correlations: RequestCorrelation[]) {
